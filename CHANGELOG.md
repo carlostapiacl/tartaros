@@ -5,6 +5,12 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Documentation
+
+- `--private-tmp` is listed with the filesystem options and documented for Linux too:
+  the run gets a private, writable `TMPDIR` there as well (measured on Linux 7.1), while
+  `/tmp` stays read-only; only macOS also scopes AF_UNIX to it.
+
 ## [0.1.0-alpha.28] — 2026-11-30
 
 ### Added

@@ -19,6 +19,7 @@ tartaros run [options] -- <command> [args...]
 | `--read-deny DIR` | deny reads of this path (secrets; repeatable) |
 | `--read-allow DIR` | re-allow reads of a branch inside a read-deny (deepest rule wins; repeatable) |
 | `--materialize` | pre-create absent top-level trust-handoff placeholders so the Linux carve protects them |
+| `--private-tmp` | a run-private, writable `TMPDIR` (macOS and Linux; `/tmp` itself stays read-only). On macOS AF_UNIX is also scoped to it, so a headless browser's control socket lands there and not in the shared temp; on Linux AF_UNIX stays all-or-nothing (`--allow-unix`) |
 
 **Network**
 
@@ -52,11 +53,10 @@ tartaros run [options] -- <command> [args...]
 | `--max-cpu SECS` | CPU-time limit (`RLIMIT_CPU`) |
 | `--strict` | guaranteed-or-abort: refuse to run if a requested cap can't be installed as a hard guarantee |
 
-**Browsers / integration (macOS)**
+**Browsers (macOS)**
 
 | option | meaning |
 |---|---|
-| `--private-tmp` | run-private `TMPDIR`, made writable and AF_UNIX-scoped to it (a headless browser's control socket lands there, not the shared temp) |
 | `--browser` | minimal extra Seatbelt grants for headless Chromium/Chrome (POSIX shm/sem, IOKit, `kern.proc.pid.`); Linux refuses it |
 
 **Git over SSH**
