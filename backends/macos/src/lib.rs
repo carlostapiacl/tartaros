@@ -126,10 +126,12 @@ impl SeatbeltBackend {
         #[cfg(unix)]
         unsafe {
             use std::os::unix::process::CommandExt;
+            let launcher = tartaros_core::tty::launcher_group();
             cmd.pre_exec(move || {
                 if libc::setpgid(0, 0) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                tartaros_core::tty::take_in_child(launcher);
                 set_rlimit(libc::RLIMIT_AS as libc::c_int, max_memory)?;
                 set_rlimit(libc::RLIMIT_NPROC as libc::c_int, max_processes)?;
                 set_rlimit(libc::RLIMIT_CPU as libc::c_int, max_cpu)?;
@@ -242,7 +244,9 @@ fn supervise(
     collectors: &mut [Box<dyn Collector>],
     sink: &mut dyn EffectSink,
 ) -> i32 {
+    let group = child.id() as libc::pid_t;
     let code = supervise_run(child, timeout, collectors, sink);
+    tartaros_core::tty::give_back(group);
     tartaros_core::signals::restore();
     code
 }
@@ -277,6 +281,7 @@ fn supervise_run(
                 return exit_code_of(status);
             }
             Ok(None) => {
+                tartaros_core::tty::follow_stop(pid);
                 for sig in tartaros_core::signals::take() {
                     kill_group(sig);
                 }
