@@ -236,6 +236,24 @@ example), since that would lift the restriction for whoever replaces it.
 Every flag, the TOML policy format and `explain` are documented in
 [`cli/README.md`](cli/README.md).
 
+## Use with OpenCode
+
+[opencode-any-sandbox](https://github.com/carlostapiacl/opencode-any-sandbox)
+runs every shell command the OpenCode V2 agent starts inside tartaros. Install
+tartaros as above, then in `~/.config/opencode/opencode.jsonc`:
+
+```jsonc
+{ "plugins": ["opencode-any-sandbox"] }
+```
+
+The agent's shell writes only to the project and a private `$TMPDIR`, has no
+network unless you list domains, and cannot write `.opencode`, `opencode.json`,
+`.claude`, `.agents`, `.codex`, `.git/hooks` or `.git/config`, so it cannot plant
+a plugin, a skill or a hook that runs later unconfined. The plugin denies the
+`write` and `edit` tools the same paths. If tartaros is missing or fails its first
+test command, shell commands are blocked rather than run unconfined. The prompt
+bar shows the state and `/sandbox` lists the policy.
+
 ## Know the edges
 
 A sandbox is only as trustworthy as its stated limits, so here they are, each with
