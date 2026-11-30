@@ -62,7 +62,7 @@ fn explain_ssh_and_destination_ports() {
         assert!(policy["confinement"]["refused"]
             .as_str()
             .unwrap()
-            .contains("cannot scope AF_UNIX"));
+            .contains("--allow-unix"));
     }
 }
 

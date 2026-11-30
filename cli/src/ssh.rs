@@ -103,7 +103,11 @@ mod unix {
             });
         }
         if let Some(socket) = &socket {
-            p.allow_unix_socket_paths.push(socket.clone());
+            // macOS scopes AF_UNIX by path; on Linux the operator already opened it
+            // whole with --allow-unix (refusal() checks), and per-path rules are refused.
+            if cfg!(target_os = "macos") {
+                p.allow_unix_socket_paths.push(socket.clone());
+            }
             p.env_set
                 .push(("SSH_AUTH_SOCK".into(), utf8(socket)?.into()));
             p.env_set.push(("SSH_AGENT_PID".into(), String::new()));
