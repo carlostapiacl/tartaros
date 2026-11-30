@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.28] — 2026-11-30
+
 ### Added
 
 - Allow individual broker destinations with `--allow-domain HOST:PORT` or TOML
