@@ -757,6 +757,14 @@ fn build_profile(policy: &Policy) -> String {
         }
     }
 
+    // A read-deny of `/` itself (deny everything, re-allow what the run needs):
+    // dyld opens the root directory before it loads anything, so without this
+    // every program aborts (SIGABRT, no message). Reading `/` itself lists only
+    // the top-level names; their contents stay denied, metadata included.
+    if policy.read_denies.iter().any(|d| canonical_best_effort(d) == Path::new("/")) {
+        p.push_str("(allow file-read-data (literal \"/\"))\n");
+    }
+
     // Single-segment glob denies (e.g. ~/.codex/*.config.toml) as anchored
     // regexes. Emitted LAST so a glob read-deny wins over the broad file-read*
     // allow. `*`/`?` match within one segment only (they never cross `/`).
@@ -1133,6 +1141,27 @@ mod tests {
         // ancestor move-blocking present
         assert!(prof.contains("(deny file-write-unlink (literal \"/work/nested/.git\"))"));
         assert!(prof.contains("(deny file-write-unlink (literal \"/work/nested\"))"));
+    }
+
+    #[test]
+    fn a_read_deny_of_the_root_lets_dyld_open_it() {
+        let root = Policy {
+            writable_roots: vec![PathBuf::from("/work")],
+            read_denies: vec![PathBuf::from("/")],
+            read_allows: vec![PathBuf::from("/usr")],
+            ..Default::default()
+        };
+        let prof = compile_profile(&root);
+        let deny = prof.find("(deny file-read* (subpath \"/\"))").unwrap();
+        let open_root = prof.find("(allow file-read-data (literal \"/\"))").unwrap();
+        assert!(open_root > deny, "the root's own read must come after the deny");
+        // Any other deny leaves the root alone.
+        let other = Policy {
+            writable_roots: vec![PathBuf::from("/work")],
+            read_denies: vec![PathBuf::from("/vault")],
+            ..Default::default()
+        };
+        assert!(!compile_profile(&other).contains("(allow file-read-data (literal \"/\"))"));
     }
 
     #[test]
