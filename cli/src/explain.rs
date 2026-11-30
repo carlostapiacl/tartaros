@@ -29,6 +29,7 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
     };
     #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
     let blocked: Option<String> = None;
+    let blocked = crate::ssh::refusal(&p).map(str::to_owned).or(blocked);
     if json {
         println!("{}", serde_json::to_string_pretty(&explain_json(&p, profile.as_ref(), blocked.as_deref())).unwrap_or_default());
         exit(if blocked.is_some() { EXIT_POLICY_REFUSED } else { 0 });
@@ -130,6 +131,13 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
         "role": p.role,
         "network": format!("{:?}", p.network),
         "egress_domains": p.allow_domains,
+        "egress_permissions": crate::egress::permissions(&p.allow_domains)
+            .map(|(host, port)| serde_json::json!({ "host": host, "port": port })).collect::<Vec<_>>(),
+        "ssh": {
+            "keys": paths(&p.ssh_keys),
+            "agent": p.ssh_agent,
+            "known_hosts": p.ssh_known_hosts.as_ref().map(|p| p.display().to_string()),
+        },
         "masked_credentials": masked,
         "request_rules": REQUEST_RULES.lock().unwrap().iter()
             .map(|r| serde_json::json!({ "host": r.host, "methods": r.methods, "paths": r.paths }))
@@ -185,7 +193,9 @@ pub(crate) fn explain(p: &Policy) {
         println!("listen ports (bind + accept, opt-in): {:?}", p.listen_ports);
     }
     if !p.allow_domains.is_empty() {
-        println!("egress domains (via broker, HTTPS/CONNECT + SSRF defense): {}", p.allow_domains.join(", "));
+        let authorities: Vec<_> = crate::egress::permissions(&p.allow_domains)
+            .map(|(host, port)| crate::egress::authority(&host, port)).collect();
+        println!("egress destinations (via broker with SSRF defense): {}", authorities.join(", "));
         if let Some(m) = MASKED.get() {
             for (name, hosts) in &m.creds {
                 println!(
@@ -214,6 +224,13 @@ pub(crate) fn explain(p: &Policy) {
     if !p.allow_mach_lookup.is_empty() {
         let base = if p.mach_lookup_only { "only these" } else { "curated base +" };
         println!("macOS Mach lookup ({base} prefix): {}", p.allow_mach_lookup.join(", "));
+    }
+    for key in &p.ssh_keys {
+        println!("ssh-key: {}", key.display());
+    }
+    println!("ssh-agent forwarding: {}", if p.ssh_agent { "enabled" } else { "disabled" });
+    if let Some(path) = &p.ssh_known_hosts {
+        println!("ssh-known-hosts: {}", path.display());
     }
     if p.private_tmp {
         println!("private tmp: a run-private TMPDIR is created, made writable, and AF_UNIX-scoped (macOS)");

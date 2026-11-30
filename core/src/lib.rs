@@ -111,10 +111,15 @@ pub struct Policy {
     /// CONNECT/forward proxy restricted to these hosts (with SSRF defense), points
     /// the agent's HTTP(S)_PROXY at it, and grants only that one loopback port. An
     /// entry beginning with `.` (e.g. `.github.com`) matches the domain and its
-    /// subdomains. This is a policy *intent*; the broker is the mechanism. Mutually
+    /// subdomains. An optional port applies to that pattern (default 443).
+    /// This is a policy *intent*; the broker is the mechanism. Mutually
     /// exclusive with a fully isolated network namespace (which cannot reach the
     /// host-loopback broker).
     pub allow_domains: Vec<String>,
+    /// Launcher options for SSH authentication and host verification.
+    pub ssh_keys: Vec<PathBuf>,
+    pub ssh_agent: bool,
+    pub ssh_known_hosts: Option<PathBuf>,
     /// Paths the agent may NOT read (secret dirs: `~/.ssh`, `~/.aws`, …). The
     /// enforcement counterpart of the secret collector.
     pub read_denies: Vec<PathBuf>,

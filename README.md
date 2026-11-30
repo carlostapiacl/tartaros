@@ -43,13 +43,29 @@ the domains you list ([evidence](evidence/2026-10-14/macos/claude-code-allow-dom
 
 **Network on an allowlist, deny by default.**
 - `--allow-domain` routes egress through a broker scoped to those domains, with
-  SSRF defense.
+  SSRF defense. Use `HOST:PORT` to grant a specific port. A bare host grants 443.
 - UDP, ICMP and raw sockets are closed too, so DNS tunnels and QUIC don't slip
   out.
 - On Linux as root the agent gets its own network namespace whose only route is
   the broker.
 - Local ports open one at a time, not all of localhost: `--port 8080` to connect,
   `--listen 8080` to serve on it.
+
+### Git over SSH
+
+A run can sign with a dedicated deploy key it never reads:
+
+```sh
+tartaros run --allow-domain github.com:22 --read-deny "$HOME/.ssh" \
+  --ssh-key "$HOME/.ssh/deploy_key" -- git ls-remote git@github.com:org/repo.git
+```
+
+A port 22 grant configures Git to connect through the egress broker. SSH checks
+host keys against a read-only copy of `~/.ssh/known_hosts`. Use
+`--ssh-known-hosts FILE` to select another trust file. The default Git command
+uses no identities. `--ssh-agent` exposes all keys in your existing agent
+instead. On Linux, Landlock cannot scope a unix socket by path, so both SSH
+authentication flags also need `--allow-unix`, which opens AF_UNIX for the run. See the [CLI reference](cli/README.md).
 
 **Your repo stays clean.**
 - `git status` shows only what the agent actually wrote, during the run and after

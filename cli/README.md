@@ -25,7 +25,10 @@ tartaros run [options] -- <command> [args...]
 | option | meaning |
 |---|---|
 | `--port N` | allow loopback TCP to this port (repeatable) |
-| `--allow-domain HOST` | scope egress to this domain via the broker (HTTPS/CONNECT on 443, SSRF-defended); no other egress (repeatable) |
+| `--allow-domain HOST[:PORT]` | allow a host and port through the egress broker, with SSRF checks. Default port 443. Repeatable. A leading dot includes subdomains. |
+| `--ssh-key PATH` | Load a key into a run-private agent. Repeatable. Encrypted keys require a TTY. On Linux, also needs `--allow-unix`. |
+| `--ssh-agent` | Forward the launcher agent socket and make all of its keys usable. On Linux, also needs `--allow-unix`. |
+| `--ssh-known-hosts FILE` | Copy this file for strict host verification. Defaults to `~/.ssh/known_hosts`. |
 | `--net` | allow all network (default: deny — and seccomp also denies UDP/ICMP/raw, not just TCP) |
 | `--isolate-net` | empty network namespace (loopback only); belt-and-suspenders over the seccomp egress close |
 | `--deny-unix` | deny AF_UNIX sockets (seccomp) — blocks reaching a host daemon socket (docker.sock, D-Bus) |
@@ -56,6 +59,16 @@ tartaros run [options] -- <command> [args...]
 | `--private-tmp` | run-private `TMPDIR`, made writable and AF_UNIX-scoped to it (a headless browser's control socket lands there, not the shared temp) |
 | `--browser` | minimal extra Seatbelt grants for headless Chromium/Chrome (POSIX shm/sem, IOKit, `kern.proc.pid.`); Linux refuses it |
 
+**Git over SSH**
+
+A port 22 grant sets `GIT_SSH_COMMAND` for Git unless the launcher passes it
+with `--env`. The command uses `tartaros proxy-connect HOST PORT`, which reads
+`HTTPS_PROXY` or `https_proxy` and relays the SSH stream through CONNECT.
+SSH uses strict host key checking against a read-only copy. The copy is empty
+if the default known-hosts file is absent. The generated command uses no
+identities unless the launcher opts in to an agent. The selected key files
+are denied to the sandbox, and the dedicated agent ends with the run.
+
 **Policy sources & logging**
 
 | option | meaning |
@@ -85,6 +98,9 @@ read_denies = ["~/.ssh", "~/.aws"]
 read_allows = ["./repo/runs/mine"]      # re-allow a branch inside a read-deny
 local_ports = [8001, 8081]
 net = false                             # default-deny egress (all protocols)
+allow_domains = ["github.com:22", "example.com"]
+# ssh_keys = ["~/.ssh/deploy_key"]        # On Linux, also deny_unix_sockets = false. Use ssh_agent = true to forward an existing agent instead.
+# ssh_known_hosts = "~/.ssh/known_hosts"
 deny_unix_sockets = false
 isolate_pids = false
 isolate_network = false

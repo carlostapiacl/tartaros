@@ -86,6 +86,10 @@ than you asked for.
   an `ssh-agent` started inside the run, a test server on a unix socket.
   `--allow-unix` opens AF_UNIX for such a run, all of it, and the run warns when a
   daemon socket is present.
+  The SSH authentication flags (`--ssh-key`, `--ssh-agent`) need the agent
+  socket, so on Linux they also require `--allow-unix` and refuse to run without
+  it. (`--private-tmp` scopes AF_UNIX only on macOS.)
+
 - **No disk-space quota.** `--max-mem` caps memory, not disk: an agent can fill a
   writable root (and the underlying filesystem) until it is full — a host DoS that
   path-based confinement does not stop. Open fds are bounded (hard `RLIMIT_NOFILE`

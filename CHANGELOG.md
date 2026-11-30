@@ -5,6 +5,15 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- Allow individual broker destinations with `--allow-domain HOST:PORT` or TOML
+  `allow_domains`. Bare hosts default to port 443.
+- Route Git SSH via `tartaros proxy-connect` for port 22 grants. Verify server
+  keys against a read-only known-hosts copy.
+- Opt in to a dedicated agent with `--ssh-key` or forward the existing
+  agent with `--ssh-agent`. Explain reports destination ports and SSH settings.
+
 ## [0.1.0-alpha.27] — 2026-11-27
 
 ### Added

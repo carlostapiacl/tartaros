@@ -36,6 +36,14 @@ pub(crate) struct PolicyFile {
     pub(crate) listen_any: bool,
     #[serde(default)]
     pub(crate) net: bool,
+    #[serde(default)]
+    pub(crate) allow_domains: Vec<String>,
+    #[serde(default)]
+    pub(crate) ssh_keys: Vec<String>,
+    #[serde(default)]
+    pub(crate) ssh_agent: bool,
+    #[serde(default)]
+    pub(crate) ssh_known_hosts: Option<String>,
     /// Unset keeps the default (denied on Linux); `false` is --allow-unix.
     #[serde(default)]
     pub(crate) deny_unix_sockets: Option<bool>,
@@ -212,9 +220,10 @@ pub(crate) fn request_rules(p: &Policy) -> Option<std::sync::Arc<tartaros_broker
         exit(EXIT_POLICY_REFUSED);
     });
     let excluded = MASKED.get().map(|m| m.exclude.clone()).unwrap_or_default();
+    let allowed_hosts: Vec<String> = crate::egress::permissions(&p.allow_domains).map(|(host, _)| host).collect();
     for r in &list {
         let name = r.host.trim_start_matches('.');
-        if !tartaros_broker::host_covered(&p.allow_domains, name) {
+        if !tartaros_broker::host_covered(&allowed_hosts, name) {
             eprintln!("tartaros: request rule for {}: not an allowed egress domain (--allow-domain); refusing to run.", r.host);
             exit(EXIT_POLICY_REFUSED);
         }
