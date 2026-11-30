@@ -5,6 +5,15 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`setup apparmor` suggests a copy it would accept.** When it refuses a binary
+  whose directory a user can change, it suggested installing to
+  `/usr/local/bin/tartaros`, which it refuses again on hosts where that
+  directory is user-writable (GitHub's Ubuntu runners). It now names the first
+  of `/usr/local/bin`, `/usr/local/libexec/tartaros` and `/usr/libexec/tartaros`
+  that passes the same check, with `install -D`.
+
 ## [0.1.0-alpha.28] — 2026-11-30
 
 ### Added
