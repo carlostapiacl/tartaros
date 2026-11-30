@@ -96,7 +96,7 @@ const mainPkg = {
   description: "Run a command confined by a policy, on the OS's own sandbox. Prebuilt binaries.",
   keywords: [
     "sandbox", "landlock", "seatbelt", "appcontainer", "agents", "ai-agents", "coding-agent",
-    "agent-security", "claude-code", "codex", "opencode", "mcp", "security", "isolation",
+    "agent-security", "claude-code", "codex", "opencode", "security", "isolation",
   ],
   main: "index.js",
   bin: { tartaros: "bin/tartaros.js" },
