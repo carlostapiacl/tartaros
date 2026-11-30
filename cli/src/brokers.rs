@@ -126,7 +126,8 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
         eprintln!("tartaros: --allow-domain runs the broker and bridges it into the agent's network namespace; it contradicts --isolate-net (no egress at all). Drop one.");
         exit(2);
     }
-    let hosts = p.allow_domains.clone();
+    let permissions: Vec<_> = crate::egress::permissions(&p.allow_domains).collect();
+    let hosts: Vec<_> = permissions.iter().map(|(host, port)| crate::egress::authority(host, *port)).collect();
     // The broker's decisions go to the run's --log (its own append handle, the same
     // filter as the supervisor's), or nowhere: before, they went to an in-memory sink
     // nobody read, so a run's egress decisions were lost.
@@ -159,8 +160,7 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
     let make_broker = || {
         let b = tartaros_broker::Broker::new(p.role.clone(), vec![])
             .insecure_no_auth() // the sandbox boundary is the auth; no secret to send
-            .with_allowed_hosts(hosts.clone())
-            .with_connect_ports(vec![443]) // HTTPS only (ADV-03)
+            .with_egress_permissions(permissions.clone())
             .with_allow_internal(false) // SSRF / rebinding defense stays on
             .with_loopback_ports(loopback_ports.clone()); // declared local_ports (N1)
         let b = match &masked {
@@ -185,14 +185,14 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
     // agent's loopback is its OWN (empty) netns loopback, NOT the host's where the
     // local services live — so loopback must route THROUGH the broker, which forwards
     // to the host loopback. Either way declared local_ports stay reachable.
-    let set_proxy = |ip: &str, port: u16, exempt_loopback: bool| {
+    let set_proxy = |p: &mut Policy, ip: &str, port: u16, exempt_loopback: bool| {
         let proxy = format!("http://{ip}:{port}");
         for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
-            std::env::set_var(k, &proxy);
+            p.env_set.push((k.to_string(), proxy.clone()));
         }
         let no_proxy = if exempt_loopback { "127.0.0.1,localhost,::1" } else { "" };
         for k in ["NO_PROXY", "no_proxy"] {
-            std::env::set_var(k, no_proxy);
+            p.env_set.push((k.to_string(), no_proxy.to_string()));
         }
     };
 
@@ -220,7 +220,7 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
             Ok((ns, port)) => {
                 p.local_ports.push(port); // reach the broker inside the netns
                 p.egress_netns = Some(ns.name.clone());
-                set_proxy(&ns.host_ip, port, false); // netns: loopback via broker
+                set_proxy(p, &ns.host_ip, port, false); // netns: loopback via broker
                 eprintln!(
                     "tartaros: egress broker on {}:{port} in a scoped network namespace — allowed: {} (NET-01 closed: the agent has no route except to the broker)",
                     ns.host_ip,
@@ -251,8 +251,8 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
             eprintln!("tartaros: cannot start egress broker on 127.0.0.1:{port}: {e}");
             exit(1);
         });
-        set_proxy("127.0.0.1", port, false); // route everything (incl. loopback) via the broker
-        eprintln!("tartaros: egress broker on 127.0.0.1:{port} — allowed: {} (HTTPS/443; {})", hosts.join(", "), tunnel_note(masked.is_some()));
+        set_proxy(p, "127.0.0.1", port, false); // route everything (incl. loopback) via the broker
+        eprintln!("tartaros: egress broker on 127.0.0.1:{port} — allowed: {} ({})", hosts.join(", "), tunnel_note(masked.is_some()));
         std::thread::spawn(move || {
             let mut sink = Tee(tartaros_broker::RefusalReport::stderr(), open_sink());
             let _ = broker.serve(listener, &mut sink);
@@ -269,8 +269,8 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
         exit(1);
     });
     p.local_ports.push(port);
-    set_proxy("127.0.0.1", port, true); // loopback broker: direct loopback ok
-    eprintln!("tartaros: egress broker on 127.0.0.1:{port} — allowed: {} (HTTPS/443; {})", hosts.join(", "), tunnel_note(masked.is_some()));
+    set_proxy(p, "127.0.0.1", port, true); // loopback broker: direct loopback ok
+    eprintln!("tartaros: egress broker on 127.0.0.1:{port} — allowed: {} ({})", hosts.join(", "), tunnel_note(masked.is_some()));
     #[cfg(target_os = "linux")]
     eprintln!("tartaros: warning: {NET01_FALLBACK}");
     std::thread::spawn(move || {

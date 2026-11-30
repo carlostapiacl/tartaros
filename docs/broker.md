@@ -131,6 +131,19 @@ What it costs and what it does not do:
   (`tlsTerminate.caCertPath`).
 - See *Secrets and exec environments* below for what the launcher must not do.
 
+## Host and port grants
+
+`--allow-domain HOST[:PORT]` and TOML `allow_domains` entries scope the egress
+broker to destination pairs. A bare host grants port 443. `.example.com:22`
+covers that domain and its subdomains on port 22. Internal IP checks apply on
+every port. Local service grants from `--port` retain their loopback exception.
+
+For SSH, `tartaros proxy-connect HOST PORT` reads the run's HTTP proxy URL from
+`HTTPS_PROXY` or `https_proxy` and sends CONNECT. Git uses this command
+automatically when port 22 is granted, unless the launcher supplies
+`--env GIT_SSH_COMMAND`. Hosts subject to TLS termination still require TLS
+on their CONNECT tunnels.
+
 ## Request rules (`--allow-request`)
 
 An allowed domain is HTTPS to all of it: with `--allow-domain api.github.com` and a

@@ -15,7 +15,7 @@
 //!                          opt-in: an inbound channel, see docs/limits.md)
 //!   --listen any           any port, ephemeral included; Linux only, inside the run's own
 //!                          empty network namespace (refused where it would reach the LAN)
-//!   --allow-domain HOST    egress ONLY to this domain, via the capability broker
+//!   --allow-domain HOST[:PORT] egress to this destination via the broker
 //!                          (CONNECT/HTTPS + SSRF defense); repeatable
 //!   --net                  allow all network (default: denied)
 //!   --deny-unix            deny AF_UNIX sockets (Linux, seccomp; the default there)
@@ -56,6 +56,9 @@ mod snapshot;
 
 mod apparmor;
 mod brokers;
+mod egress;
+mod proxy_connect;
+mod ssh;
 mod explain;
 mod log;
 mod policy_file;
@@ -92,6 +95,14 @@ fn main() {
     take_secrets_from_pipe();
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
+        #[cfg(unix)]
+        Some("internal-ssh-guard") => ssh::guard_main(&args[1..]),
+        Some("proxy-connect") => {
+            if let Err(e) = proxy_connect::run(&args[1..]) {
+                eprintln!("tartaros: proxy-connect: {e}");
+                exit(1);
+            }
+        }
         Some("run") => cmd_run(&args[1..]),
         Some("explain") => cmd_explain(&args[1..]),
         Some("why") => cmd_why(&args[1..]),
@@ -141,6 +152,7 @@ TartarOS — secure agent runtime. NOTHING ESCAPES THE BOUNDARY.
 
 USAGE:
   tartaros run [options] -- <command> [args...]   run a command confined by a policy
+  tartaros proxy-connect HOST PORT                tunnel stdin/stdout through HTTPS_PROXY
   tartaros explain [options]                      print what a policy grants, without running
   tartaros why read|write PATH [options]          which rule of the policy allows or denies that access
   tartaros snapshot list | diff ID                the snapshots taken with run --snapshot
@@ -170,8 +182,13 @@ POLICY:
   --listen any           any port, ephemeral (0) included, for test suites. Linux
                          only, in the run's own empty network namespace; refused
                          (exit 78) where a listener would be reachable from the LAN
-  --allow-domain HOST    egress ONLY to this domain through the broker (HTTPS via
-                         CONNECT, SSRF-defended); .example.com matches subdomains
+  --allow-domain HOST[:PORT]
+                         allow a destination through the egress broker (default 443,
+                         repeatable); .example.com matches the domain and subdomains
+  --ssh-key PATH         macOS: load a key into a run-private ssh-agent (repeatable)
+  --ssh-agent            macOS: forward the launcher agent; all its keys are usable
+  --ssh-known-hosts FILE use a read-only copy for strict SSH host verification
+                         (default ~/.ssh/known_hosts)
   --net                  allow all network (default: denied)
 
 HARDENING (Linux; the hostile/multi-tenant profiles set these):
@@ -202,7 +219,7 @@ HARDENING (Linux; the hostile/multi-tenant profiles set these):
                          create repos and conftest.py. Refused if it overlaps another
                          writable root, holds $HOME or the starting directory, or is a
                          git repo. Repeatable; said at start and in explain
-  --private-tmp          run-private TMPDIR; AF_UNIX scoped to it (headless browsers)
+  --private-tmp          run-private TMPDIR, with AF_UNIX scoped to it on macOS
   --browser              macOS: minimal extra Seatbelt grants for headless Chromium/Chrome
   --mach-lookup-only     macOS: allowMachLookup opens ONLY its prefixes, without the
                          curated base of system services (breaks the keychain, etc.)
@@ -261,6 +278,10 @@ fn cmd_run(rest: &[String]) -> ! {
     reexec_without_secrets();
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     refuse_exposed_secrets(&p);
+    if let Some(reason) = ssh::refusal(&p) {
+        eprintln!("tartaros: SSH: {reason}");
+        exit(EXIT_POLICY_REFUSED);
+    }
     if p.writable_roots.is_empty() {
         eprintln!("warning: no --write roots; the command cannot write anywhere");
     }
@@ -268,8 +289,8 @@ fn cmd_run(rest: &[String]) -> ! {
     // Note: the environment is scrubbed to a safe allowlist by the BACKEND at spawn
     // (F-13, `Policy::child_env`), so secrets in the launcher's env never reach the
     // agent and the guarantee holds for any embedder, not just this CLI. The broker
-    // and --private-tmp set their vars (proxy, TMPDIR) in this process's env below;
-    // those names are in the allowlist, so they survive into the child.
+    // sets its proxy variables in the policy. The TMPDIR from --private-tmp survives
+    // because it is in the allowlist.
     // Domain-scoped egress: start the capability broker and route the agent
     // through it. On Linux-as-root this builds a scoped network namespace (NET-01);
     // the returned guard tears it (netns + veth + firewall rule) down after the run.
@@ -305,7 +326,18 @@ fn cmd_run(rest: &[String]) -> ! {
     warn_reachable_host_sockets(&p);
     #[cfg(target_os = "linux")]
     warn_roots_without_new_entries(&p);
-    let code = run(&p, &cmd, log.as_ref());
+    let ssh_guard = ssh::setup(&mut p);
+    let code = match ssh_guard {
+        Ok(guard) => {
+            let code = run(&p, &cmd, log.as_ref());
+            drop(guard);
+            code
+        }
+        Err(e) => {
+            eprintln!("tartaros: SSH: {e}");
+            EXIT_POLICY_REFUSED
+        }
+    };
     // What the broker decided is in its log before the launcher exits: a refusal
     // in the run's last milliseconds was lost (`--egress-log` came back empty).
     tartaros_broker::flush(std::time::Duration::from_secs(2));
@@ -674,6 +706,10 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
         p.read_allows = pf.read_allows.iter().map(|s| PathBuf::from(expand_path(s))).collect();
         p.fs_rules.extend(pf.write_denies.iter().map(|s| FsRule { path: PathBuf::from(expand_path(s)), access: Access::Deny, even_if_absent: true }));
         p.local_ports = pf.local_ports;
+        p.allow_domains = pf.allow_domains;
+        p.ssh_keys = pf.ssh_keys.iter().map(|s| PathBuf::from(expand_path(s))).collect();
+        p.ssh_agent = pf.ssh_agent;
+        p.ssh_known_hosts = pf.ssh_known_hosts.map(|s| PathBuf::from(expand_path(&s)));
         p.listen_ports = pf.listen_ports;
         p.listen_any = pf.listen_any;
         p.network = Some(if pf.net { Network::Allowed } else { Network::Denied });
@@ -752,6 +788,9 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
                 v => p.listen_ports.push(v.parse().unwrap_or_else(|_| { eprintln!("bad --listen (a port, or `any`)"); exit(2); })),
             },
             "--allow-domain" => p.allow_domains.push(val()),
+            "--ssh-key" => p.ssh_keys.push(PathBuf::from(expand_path(&val()))),
+            "--ssh-agent" => p.ssh_agent = true,
+            "--ssh-known-hosts" => p.ssh_known_hosts = Some(PathBuf::from(expand_path(&val()))),
             "--net" => p.network = Some(Network::Allowed),
             "--deny-unix" => p.deny_unix_sockets = true,
             "--allow-unix" => p.deny_unix_sockets = false,
@@ -785,6 +824,12 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
                 other => { eprintln!("error: --log-format is jsonl or otlp, not {other:?}"); exit(2); }
             }),
             other => { eprintln!("unknown option: {other}"); exit(2); }
+        }
+    }
+    for entry in &p.allow_domains {
+        if let Err(e) = egress::parse_destination(entry) {
+            eprintln!("tartaros: {e}");
+            exit(2);
         }
     }
     // Any-depth denies, now that every writable root is known (a backend that

@@ -198,11 +198,10 @@ pub struct Broker {
     /// incl. cloud metadata, ULA). Default false: an allowed hostname that
     /// resolves to an internal address is refused (SSRF / DNS-rebinding defense).
     allow_internal: bool,
-    /// CONNECT destination ports allowed (ADV-03). `None` = any port (the library
-    /// default, back-compat). Domain-scoped egress sets this to `[443]` so an
-    /// allowed host cannot be reached on an arbitrary TCP port — `--allow-domain`
-    /// is a capability to speak HTTPS to the host, not raw TCP to any port on it.
+    /// Optional global CONNECT port restriction for existing library callers.
     allowed_connect_ports: Option<Vec<u16>>,
+    /// External destination pairs for scoped forward proxy and CONNECT egress.
+    egress_permissions: Option<Vec<(String, u16)>>,
     /// Loopback ports the agent may reach THROUGH the broker (plain HTTP forward or
     /// CONNECT) — the role's declared `local_ports` (e.g. a local MCP server or model
     /// proxy on 127.0.0.1). A deliberate, operator-declared exception to the SSRF
@@ -276,6 +275,7 @@ impl Broker {
             allowed_hosts: Vec::new(),
             allow_internal: false,
             allowed_connect_ports: None,
+            egress_permissions: None,
             loopback_ports: Vec::new(),
             masks: None,
             mitm: None,
@@ -298,20 +298,32 @@ impl Broker {
             && self.loopback_ports.contains(&port)
     }
 
-    /// Restrict CONNECT tunnels to these destination ports (ADV-03). Domain-scoped
-    /// egress uses `[443]`: an allow-listed host is reachable only for HTTPS, not
-    /// as an arbitrary TCP endpoint on some alternate port. Unset = any port.
+    /// Restrict CONNECT tunnels to these destination ports for all allowed hosts.
+    /// Unset = any port, subject to any host-specific egress permissions.
     pub fn with_connect_ports(mut self, ports: Vec<u16>) -> Self {
         self.allowed_connect_ports = Some(ports);
         self
     }
 
-    /// Is `port` an allowed CONNECT destination port? Unset list = any (back-compat).
-    fn connect_port_allowed(&self, port: u16) -> bool {
-        match &self.allowed_connect_ports {
-            Some(ports) => ports.contains(&port),
-            None => true,
-        }
+    /// Restrict forward proxy and CONNECT to these (host pattern, port) pairs.
+    /// A leading dot matches the domain and its subdomains. An empty list denies
+    /// all external targets. Separate host and CONNECT port restrictions still apply.
+    pub fn with_egress_permissions(mut self, permissions: Vec<(String, u16)>) -> Self {
+        self.egress_permissions = Some(permissions);
+        self
+    }
+
+    fn egress_port_allowed(&self, host: &str, port: u16) -> bool {
+        self.egress_permissions.as_ref().is_none_or(|permissions| {
+            permissions.iter().any(|(pattern, allowed_port)| {
+                *allowed_port == port && egress::host_matches(pattern, host)
+            })
+        })
+    }
+
+    fn connect_port_allowed(&self, host: &str, port: u16) -> bool {
+        self.egress_port_allowed(host, port)
+            && self.allowed_connect_ports.as_ref().is_none_or(|ports| ports.contains(&port))
     }
 
     /// Allow forwarding to internal/private IP ranges (off by default). Only for
@@ -333,7 +345,11 @@ impl Broker {
     /// Is `host` permitted by the egress allow-list? Empty list = allow all,
     /// unless forwarding is off.
     fn host_allowed(&self, host: &str) -> bool {
-        self.forward && egress::host_allowed(&self.allowed_hosts, host)
+        self.forward
+            && egress::host_allowed(&self.allowed_hosts, host)
+            && self.egress_permissions.as_ref().is_none_or(|permissions| {
+                permissions.iter().any(|(pattern, _)| egress::host_matches(pattern, host))
+            })
     }
 
     /// Turn the forward proxy and CONNECT off: the broker serves its capabilities
@@ -577,9 +593,15 @@ impl Broker {
         // it — and only on exactly the declared ports.
         let loopback_ok = self.loopback_allowed(&host, port);
 
-        // Egress allow-list (host-based mediation): a host off the list is
-        // refused here, before any connection or secret injection.
-        if !loopback_ok && !self.host_allowed(&host) {
+        // Plain HTTP forward keeps its host-only mediation (as before host:port
+        // permissions existed): the per-port pairs scope CONNECT tunnels, where an
+        // allowed host could otherwise be reached as a raw TCP endpoint.
+        let refusal: Option<&[u8]> = if loopback_ok || self.host_allowed(&host) {
+            None
+        } else {
+            Some(b"host not allowed")
+        };
+        if let Some(body) = refusal {
             send_event(tx, EffectEvent::now(
                 self.role.clone(),
                 Axis::Network,
@@ -589,7 +611,6 @@ impl Broker {
                 Outcome::Denied,
                 "broker",
             ));
-            let body = b"host not allowed";
             let _ = client.write_all(
                 format!(
                     "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -778,7 +799,7 @@ impl Broker {
 
         // Declared loopback service (local_ports): a CONNECT tunnel to
         // 127.0.0.1:<declared port> is allowed (e.g. an HTTPS model proxy on
-        // loopback), skipping the host allow-list, the 443-only port mediation and
+        // loopback), skipping the host allow-list, the host-specific port mediation and
         // the SSRF block — the operator declared this exact port.
         let loopback_ok = self.loopback_allowed(&host, port);
 
@@ -797,12 +818,11 @@ impl Broker {
         }
 
         // Port mediation (ADV-03): a CONNECT tunnel to an allow-listed host is
-        // still only permitted on an allowed destination port (443 for
-        // domain-scoped egress), so an authorized host cannot be reached as a raw
+        // still only permitted on an allowed destination port, so an authorized host cannot be reached as a raw
         // TCP endpoint on an arbitrary port. The broker does NOT inspect TLS/SNI or
         // the certificate — the tunnel is end-to-end by design — so this is a
         // host:port capability, not a semantic "HTTPS to domain X" guarantee.
-        if !loopback_ok && !self.connect_port_allowed(port) {
+        if !loopback_ok && !self.connect_port_allowed(&host, port) {
             send_event(tx, EffectEvent::now(
                 self.role.clone(),
                 Axis::Network,
@@ -1098,10 +1118,10 @@ fn parse_abs_uri(uri: &str) -> Option<(String, u16, String)> {
         None => (rest, "/"),
     };
     let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse().ok()?),
-        None => (authority.to_string(), 80u16),
+        Some((h, p)) if !authority.ends_with(']') => (h, p.parse().ok()?),
+        _ => (authority, 80u16),
     };
-    Some((host, port, path.to_string()))
+    Some((host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host).to_string(), port, path.to_string()))
 }
 
 #[cfg(test)]
@@ -1300,6 +1320,28 @@ mod tests {
         assert!(w.host_allowed("uploads.api.github.com"));
         assert!(!w.host_allowed("github.com.evil.com"));
         assert!(!w.host_allowed("evilgithub.com"));
+    }
+
+    #[test]
+    fn connect_permissions_bind_ports_to_host_patterns() {
+        let broker = Broker::new("qa", vec![]).with_egress_permissions(vec![
+            ("github.com".into(), 22),
+            ("example.com".into(), 443),
+        ]);
+        assert!(broker.host_allowed("github.com"));
+        assert!(broker.connect_port_allowed("github.com", 22));
+        assert!(!broker.connect_port_allowed("github.com", 2222));
+        assert!(!broker.connect_port_allowed("github.com", 443));
+        assert!(!broker.connect_port_allowed("example.com", 22));
+        assert!(broker.connect_port_allowed("example.com", 443));
+        assert!(!broker.host_allowed("other.com"));
+
+        let scoped = Broker::new("qa", vec![])
+            .with_egress_permissions(vec![(".github.com".into(), 22)]);
+        assert!(scoped.connect_port_allowed("github.com", 22));
+        assert!(scoped.connect_port_allowed("UPLOADS.Api.GitHub.com", 22));
+        assert!(!scoped.connect_port_allowed("evilgithub.com", 22));
+        assert!(!scoped.connect_port_allowed("github.com.example.com", 22));
     }
 
     #[test]

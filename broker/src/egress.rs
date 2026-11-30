@@ -9,16 +9,18 @@ pub(crate) fn host_allowed(allowed: &[String], host: &str) -> bool {
     if allowed.is_empty() {
         return true;
     }
-    allowed.iter().any(|h| {
-        if let Some(suffix) = h.strip_prefix('.') {
-            host.eq_ignore_ascii_case(suffix)
-                || host
-                    .to_ascii_lowercase()
-                    .ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
-        } else {
-            host.eq_ignore_ascii_case(h)
-        }
-    })
+    allowed.iter().any(|pattern| host_matches(pattern, host))
+}
+
+pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
+    if let Some(suffix) = pattern.strip_prefix('.') {
+        host.eq_ignore_ascii_case(suffix)
+            || host
+                .to_ascii_lowercase()
+                .ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
+    } else {
+        host.eq_ignore_ascii_case(pattern)
+    }
 }
 
 /// [`host_allowed`] without its "empty list = every host" rule: an empty list
