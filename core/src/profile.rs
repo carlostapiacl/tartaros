@@ -73,6 +73,35 @@ impl Profile {
         }
     }
 
+    /// Credential locations every profile makes unreadable, relative to the home
+    /// directory. Re-open one with `--read-allow` (the same path drops it; a path
+    /// inside it re-opens just that branch). Without a profile nothing is denied by
+    /// default, so existing callers that pass their own policy are unchanged.
+    pub const SECRET_PATHS: &'static [&'static str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".docker/config.json",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".config/gh",
+        ".config/gcloud",
+        ".azure",
+    ];
+
+    /// The existing credential paths under `home` this profile denies by default.
+    /// Absent ones are skipped: there is nothing to read, and a deny on a missing
+    /// path would make some backends refuse to start.
+    pub fn secret_denies(self, home: &std::path::Path) -> Vec<std::path::PathBuf> {
+        Self::SECRET_PATHS
+            .iter()
+            .map(|rel| home.join(rel))
+            .filter(|path| path.symlink_metadata().is_ok())
+            .collect()
+    }
+
     /// One-line statement of what this tier confines.
     pub fn tier(self) -> &'static str {
         match self {

@@ -208,6 +208,13 @@ it guarantees, and the caveat prints on `run` and on `explain`.
 | `hostile-code` | + PID/mount isolation, seccomp hardening | actively malicious code on a shared kernel |
 | `multi-tenant` | + egress-free network namespace | the most a single kernel can give; full tenant isolation is the [microVM backend](docs/microvm-backend.md) |
 
+Every profile also makes the usual credential locations unreadable: `~/.ssh`,
+`~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`, `~/.npmrc`,
+`~/.pypirc`, `~/.config/gh`, `~/.config/gcloud` and `~/.azure` (the ones that
+exist). `--read-allow` with the same path re-opens one, and a path inside it
+re-opens only that branch (`--read-allow ~/.ssh/known_hosts`). Without
+`--profile`, nothing is denied by default.
+
 ## Install
 
 ```

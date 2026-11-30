@@ -14,6 +14,14 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 - Opt in to a dedicated agent with `--ssh-key` or forward the existing
   agent with `--ssh-agent`. Explain reports destination ports and SSH settings.
 
+### Changed
+
+- **Every `--profile` denies reading the usual credential locations** (`~/.ssh`,
+  `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker/config.json`, `~/.netrc`,
+  `~/.npmrc`, `~/.pypirc`, `~/.config/gh`, `~/.config/gcloud`, `~/.azure`, the
+  ones that exist). `--read-allow PATH` re-opens one. Runs without `--profile`
+  are unchanged.
+
 ## [0.1.0-alpha.27] — 2026-11-27
 
 ### Added
