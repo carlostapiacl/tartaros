@@ -764,8 +764,18 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     }
     // Apply the profile baseline BEFORE flags, so explicit flags can still extend
     // it. Profiles only tighten; they never grant.
+    let mut profile_secrets: Vec<PathBuf> = Vec::new();
     if let Some(pr) = profile {
         pr.apply(&mut p);
+        // Every profile makes the usual credential locations unreadable.
+        if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+            profile_secrets = pr.secret_denies(std::path::Path::new(&home));
+            for path in &profile_secrets {
+                if !p.read_denies.contains(path) {
+                    p.read_denies.push(path.clone());
+                }
+            }
+        }
     }
 
     let mut log: Option<String> = None;
@@ -825,6 +835,14 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
             }),
             other => { eprintln!("unknown option: {other}"); exit(2); }
         }
+    }
+    // A --read-allow naming a profile default (or a directory above it) drops
+    // that default; one inside it re-opens only that branch, as with any deny.
+    if !profile_secrets.is_empty() {
+        let allows = p.read_allows.clone();
+        p.read_denies.retain(|deny| {
+            !(profile_secrets.contains(deny) && allows.iter().any(|allow| deny.starts_with(allow)))
+        });
     }
     for entry in &p.allow_domains {
         if let Err(e) = egress::parse_destination(entry) {

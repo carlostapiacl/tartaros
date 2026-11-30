@@ -40,7 +40,7 @@ tartaros run [options] -- <command> [args...]
 | `--isolate-pids` | private PID + mount namespace (root or an unprivileged user namespace) |
 | `--seccomp-strict` | deny dangerous syscalls (module load, kexec, ptrace, bpf, mount, mknod, …) |
 | `--isolate-proc` | exclude /proc from reads |
-| `--profile NAME` | `local-agent` \| `hostile-code` \| `multi-tenant` — a named tier applied before flags |
+| `--profile NAME` | `local-agent` \| `hostile-code` \| `multi-tenant` — a named tier applied before flags; every tier also denies reading the usual credential locations (`~/.ssh`, `~/.aws`, `~/.config/gh`…), re-opened with `--read-allow` |
 
 **Resources & lifecycle**
 
