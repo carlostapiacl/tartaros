@@ -5,6 +5,14 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **`--private-tmp` on macOS also sets `MAC_CHROMIUM_TMPDIR`** to the run's private
+  tmp. Chromium on macOS ignores `TMPDIR` and reads that variable; without it Chrome
+  put its ProcessSingleton socket in the user's shared temp (`getconf
+  DARWIN_USER_TEMP_DIR`), where the run cannot bind AF_UNIX, and aborted ("Failed to
+  create a ProcessSingleton"). Linux is unchanged.
+
 ## [0.1.0-alpha.28] — 2026-11-30
 
 ### Added

@@ -56,7 +56,7 @@ tartaros run [options] -- <command> [args...]
 
 | option | meaning |
 |---|---|
-| `--private-tmp` | run-private `TMPDIR`, made writable and AF_UNIX-scoped to it (a headless browser's control socket lands there, not the shared temp) |
+| `--private-tmp` | run-private `TMPDIR`, made writable and AF_UNIX-scoped to it (a headless browser's control socket lands there, not the shared temp); also `MAC_CHROMIUM_TMPDIR`, which Chromium reads instead of `TMPDIR` |
 | `--browser` | minimal extra Seatbelt grants for headless Chromium/Chrome (POSIX shm/sem, IOKit, `kern.proc.pid.`); Linux refuses it |
 
 **Git over SSH**

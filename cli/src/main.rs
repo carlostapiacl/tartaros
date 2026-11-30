@@ -391,6 +391,14 @@ fn setup_private_tmp(p: &mut Policy) -> Option<std::path::PathBuf> {
     for k in ["TMPDIR", "TMP", "TEMP"] {
         std::env::set_var(k, &dir);
     }
+    // Chromium on macOS ignores TMPDIR (the system sets it) and reads its own
+    // variable; without it Chrome puts its ProcessSingleton socket in the user's
+    // shared temp (`getconf DARWIN_USER_TEMP_DIR`), where AF_UNIX is not allowed.
+    if cfg!(target_os = "macos") {
+        if let Some(d) = dir.to_str() {
+            p.env_set.push(("MAC_CHROMIUM_TMPDIR".into(), d.into()));
+        }
+    }
     p.writable_roots.push(dir.clone());
     p.unix_socket_subpaths.push(dir.clone());
     eprintln!(
