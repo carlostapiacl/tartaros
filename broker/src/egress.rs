@@ -4,6 +4,7 @@
 
 /// Is `host` permitted by the egress allow-list? Empty list = allow all. An
 /// entry beginning with `.` (e.g. `.github.com`) matches that domain and its
+/// subdomains; `*.github.com` (sandbox-runtime's spelling) matches only the
 /// subdomains; otherwise it is an exact, case-insensitive host match.
 pub(crate) fn host_allowed(allowed: &[String], host: &str) -> bool {
     if allowed.is_empty() {
@@ -13,7 +14,10 @@ pub(crate) fn host_allowed(allowed: &[String], host: &str) -> bool {
 }
 
 pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix('.') {
+    if let Some(base) = pattern.strip_prefix("*.") {
+        host.to_ascii_lowercase()
+            .ends_with(&format!(".{}", base.to_ascii_lowercase()))
+    } else if let Some(suffix) = pattern.strip_prefix('.') {
         host.eq_ignore_ascii_case(suffix)
             || host
                 .to_ascii_lowercase()

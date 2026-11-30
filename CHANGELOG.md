@@ -5,6 +5,12 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `*.example.com` in `--allow-domain`, `--settings` `allowedDomains` and policy files now matches
+  the subdomains, as in sandbox-runtime. Before 0.1.0-alpha.28 it was accepted and never matched
+  anything (the broker only knew `.example.com`); 0.1.0-alpha.28 rejected it.
+
 ## [0.1.0-alpha.28] — 2026-11-30
 
 ### Added

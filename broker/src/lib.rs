@@ -1320,6 +1320,13 @@ mod tests {
         assert!(w.host_allowed("uploads.api.github.com"));
         assert!(!w.host_allowed("github.com.evil.com"));
         assert!(!w.host_allowed("evilgithub.com"));
+        // sandbox-runtime spelling: *.github.com matches subdomains only
+        let s = Broker::new("qa", vec![]).with_allowed_hosts(vec!["*.github.com".into()]);
+        assert!(s.host_allowed("api.github.com"));
+        assert!(s.host_allowed("Uploads.API.github.com"));
+        assert!(!s.host_allowed("github.com"), "apex is not a subdomain");
+        assert!(!s.host_allowed("evilgithub.com"));
+        assert!(!s.host_allowed("github.com.evil.com"));
     }
 
     #[test]
