@@ -272,7 +272,13 @@ tartaros as above, then in `~/.config/opencode/opencode.jsonc`:
 The agent's shell writes only to the project and a private `$TMPDIR`, has no
 network unless you list domains, and cannot write `.opencode`, `opencode.json`,
 `.claude`, `.agents`, `.codex`, `.git/hooks` or `.git/config`, so it cannot plant
-a plugin, a skill or a hook that runs later unconfined. The plugin denies the
+a plugin, a skill or a hook that runs later unconfined. OpenCode loads
+`.opencode/` and `opencode.json(c)` from the session's directory and every one
+above it, so a session in `pkg/` runs what `pkg/.opencode` holds. tartaros
+protects those names itself at any depth, present or not, in every run (they are
+in its trust-handoff set since the release after 0.1.0-alpha.28), like `.claude`
+and `.codex`; a run with an older tartaros holds them only where the plugin names
+them. The plugin denies the
 `write` and `edit` tools the same paths. If tartaros is missing or fails its first
 test command, shell commands are blocked rather than run unconfined. The prompt
 bar shows the state and `/sandbox` lists the policy.

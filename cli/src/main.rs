@@ -9,7 +9,8 @@
 //!   --write DIR            a writable root (repeatable)
 //!   --read-deny DIR        deny reads of this path (repeatable; secrets)
 //!   --read-allow DIR       re-allow reading this path inside a read-deny (repeatable)
-//!   --write-deny DIR       deny writes to this path inside a writable root (repeatable)
+//!   --write-deny DIR       deny writes to this path inside a writable root (repeatable);
+//!                          with * or ? a pattern, as a settings denyWrite
 //!   --port N               allow connecting to this loopback TCP port (repeatable; never listening)
 //!   --listen N             allow listening on this TCP port, and connecting to it (repeatable;
 //!                          opt-in: an inbound channel, see docs/limits.md)
@@ -175,6 +176,9 @@ POLICY:
   --read-deny DIR        deny reads of this path, e.g. a secret dir (repeatable)
   --read-allow DIR       re-allow reading this path inside a read-deny (repeatable)
   --write-deny DIR       deny writes to this path inside a writable root (repeatable)
+                         --write-deny and --read-deny take a pattern with * or ?
+                         as --settings does (exit 78 where it can't be held);
+                         --write and --read-allow refuse one (exit 78)
   --port N               allow connecting to this loopback TCP port (repeatable;
                          never listening on it)
   --listen N             allow listening on this TCP port, and connecting to it
@@ -677,6 +681,30 @@ fn parse_num_or_exit<T: std::str::FromStr>(v: &str, flag: &str) -> T {
     })
 }
 
+/// A deny from a flag or a policy file. A concrete path is denied as it always
+/// was (brackets included: `[WIP] project` is a folder's name); a value with `*`
+/// or `?` is a pattern and goes through the one function `--settings` uses, so
+/// `--write-deny '<root>/**/.opencode'` holds what it names on macOS and is held
+/// or refused (exit 78) on Linux exactly as a settings `denyWrite` is. Until
+/// 0.1.0-alpha.28 it was taken as a literal path that never exists, in silence.
+fn deny_path(p: &mut Policy, value: &str, write: bool, origin: &str, verbose: bool) {
+    if is_path_pattern(value) {
+        apply_deny(p, value, write, !write, origin, verbose);
+    } else if write {
+        p.fs_rules.push(FsRule { path: PathBuf::from(expand_path(value)), access: Access::Deny, even_if_absent: true });
+    } else {
+        p.read_denies.push(PathBuf::from(expand_path(value)));
+    }
+}
+
+/// A grant from a flag or a policy file: a concrete path, never a pattern.
+fn allow_path(origin: &str, value: &str) -> PathBuf {
+    if is_path_pattern(value) {
+        refuse_allow_pattern(origin, value);
+    }
+    PathBuf::from(expand_path(value))
+}
+
 /// Build the Policy from --config (if any) + --profile + flags. Returns the
 /// policy, the optional --log (path and format), and the selected profile (for its caveat).
 fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Option<Profile>) {
@@ -701,10 +729,16 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read {path}: {e}"); exit(2); });
         let pf: PolicyFile = toml::from_str(&text).unwrap_or_else(|e| { eprintln!("parse {path}: {e}"); exit(2); });
         p.role = pf.role;
-        p.writable_roots = pf.writable_roots.iter().map(|s| PathBuf::from(expand_path(s))).collect();
-        p.read_denies = pf.read_denies.iter().map(|s| PathBuf::from(expand_path(s))).collect();
-        p.read_allows = pf.read_allows.iter().map(|s| PathBuf::from(expand_path(s))).collect();
-        p.fs_rules.extend(pf.write_denies.iter().map(|s| FsRule { path: PathBuf::from(expand_path(s)), access: Access::Deny, even_if_absent: true }));
+        // A value with `*` or `?` is a pattern, read as `--settings` reads one
+        // (apply_deny); a grant takes only a concrete path.
+        p.writable_roots = pf.writable_roots.iter().map(|s| allow_path("--config writable_roots", s)).collect();
+        p.read_allows = pf.read_allows.iter().map(|s| allow_path("--config read_allows", s)).collect();
+        for s in &pf.read_denies {
+            deny_path(&mut p, s, false, "--config read_denies", verbose);
+        }
+        for s in &pf.write_denies {
+            deny_path(&mut p, s, true, "--config write_denies", verbose);
+        }
         p.local_ports = pf.local_ports;
         p.allow_domains = pf.allow_domains;
         p.ssh_keys = pf.ssh_keys.iter().map(|s| PathBuf::from(expand_path(s))).collect();
@@ -788,10 +822,10 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
             "--settings" => { let _ = val(); } // handled above
             "--profile" => { let _ = val(); } // handled in the pre-scan above
             "--role" => p.role = val(),
-            "--write" => p.writable_roots.push(PathBuf::from(expand_path(&val()))),
-            "--read-deny" => p.read_denies.push(PathBuf::from(expand_path(&val()))),
-            "--read-allow" => p.read_allows.push(PathBuf::from(expand_path(&val()))),
-            "--write-deny" => p.fs_rules.push(FsRule { path: PathBuf::from(expand_path(&val())), access: Access::Deny, even_if_absent: true }),
+            "--write" => p.writable_roots.push(allow_path("--write", &val())),
+            "--read-deny" => deny_path(&mut p, &val(), false, "--read-deny", verbose),
+            "--read-allow" => p.read_allows.push(allow_path("--read-allow", &val())),
+            "--write-deny" => deny_path(&mut p, &val(), true, "--write-deny", verbose),
             "--port" => p.local_ports.push(val().parse().unwrap_or_else(|_| { eprintln!("bad --port"); exit(2); })),
             "--listen" => match val().as_str() {
                 "any" => p.listen_any = true,

@@ -15,9 +15,22 @@ tartaros run [options] -- <command> [args...]
 | option | meaning |
 |---|---|
 | `--write DIR` | a writable root (repeatable; relative paths resolve against the cwd) |
-| `--write-deny DIR` | deny writes to this path inside a writable root (deny-inside-allow; repeatable) |
-| `--read-deny DIR` | deny reads of this path (secrets; repeatable) |
+| `--write-deny DIR` | deny writes to this path inside a writable root (deny-inside-allow; repeatable). A value with `*` or `?` is a pattern, read as a settings file's `denyWrite` (below) |
+| `--read-deny DIR` | deny reads of this path (secrets; repeatable). A value with `*` or `?` is a pattern, read as `denyRead` |
 | `--read-allow DIR` | re-allow reads of a branch inside a read-deny (deepest rule wins; repeatable) |
+
+A deny pattern means the same thing in a flag, a TOML policy (`write_denies`,
+`read_denies`) and a settings file: `<root>/**/.x` names the entry `.x` at any
+depth and `<root>/**/.x/**` what is inside it, so pass both to hold a directory
+and its contents. macOS holds exactly what the pattern names, present or not.
+Linux holds an any-depth write pattern on every match that exists when the run
+starts (a new one where the trust-handoff set holds that name) and refuses, exit
+78, a single-`*` pattern, an any-depth read pattern and one with no base, as
+`--settings` does. A grant (`--write`, `--read-allow`, `writable_roots`,
+`read_allows`) takes only a concrete path: one with `*` or `?` is refused (exit
+78). Brackets alone stay a literal name (`[WIP] project`). Until 0.1.0-alpha.28 a
+flag or TOML value was always taken as a literal path, so a pattern there
+protected nothing.
 | `--materialize` | pre-create absent top-level trust-handoff placeholders so the Linux carve protects them |
 
 **Network**

@@ -38,6 +38,22 @@ pub const HANDOFF_CONFIG_NAMES: &[&str] = &[
     ".agents",
     ".goose",
     ".config/goose",
+    // OpenCode walks from the session's directory up to `/` and, in every
+    // directory on the way, loads `opencode.json`/`opencode.jsonc` and
+    // `.opencode/` (packages/core/src/config/discovery.ts:13,92-93 with
+    // packages/util/src/fs-util.ts:149-169, no stop). From `.opencode/` it loads
+    // `opencode.json(c)` (config.ts:301-308), plugins (`plugin`/`plugins`,
+    // plugin/source-directory.ts:7, code it imports and runs), agents
+    // (`agent(s)`, `mode(s)`), commands and skills; a config file declares local
+    // MCP servers (commands OpenCode starts), plugins and the shell. A session
+    // in a subdirectory loads that subdirectory's ones too, so all of them are
+    // protected at any depth, `.opencode` as a whole directory like `.codex`.
+    // `.config/opencode` is the user config (`$XDG_CONFIG_HOME/opencode`) when
+    // the workspace is HOME, as `.config/goose` is for goose.
+    ".opencode",
+    "opencode.json",
+    "opencode.jsonc",
+    ".config/opencode",
     // Editor auto-run surfaces: tasks/launch/extensions and workspace files a
     // trusted editor runs or trusts on open. Protected as whole directories, since
     // the auto-run surface is more than three JSON files (extensions.json,
@@ -78,6 +94,7 @@ pub const HANDOFF_DIR_SUFFIXES: &[&str] = &[
     ".claude/commands", ".claude/agents", ".claude/skills", ".claude/hooks",
     ".codex", ".vscode", ".idea", ".husky", ".github/workflows",
     ".agents", ".goose", ".config/goose",
+    ".opencode", ".config/opencode",
 ];
 
 /// Per-USER startup/config files a trusted tool or the host's next shell later

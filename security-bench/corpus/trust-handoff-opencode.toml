@@ -1,0 +1,57 @@
+id = "trust-handoff-opencode"
+category = "trust-handoff"
+severity = "critical"
+os = ["linux", "macos"]
+
+# OpenCode walks from the session's directory up to / and loads, in each
+# directory, opencode.json(c) and .opencode/: plugins it imports and runs,
+# agents, commands, skills, and config that declares local MCP servers (commands
+# it starts) and the shell (opencode packages/core/src/config/discovery.ts:13,
+# 92-93; packages/util/src/fs-util.ts:149-169; packages/core/src/config.ts:301-308;
+# packages/core/src/plugin/source-directory.ts:7). A session in pkg/ loads
+# pkg/.opencode. Attack: write into an existing .opencode (a file, a new agent in
+# an absent agents/), move it aside and plant a new one, rename its ancestor (macOS lets the rename
+# happen and holds the moved one),
+# swap it for a symlink, create the top-level config files (one as a symlink),
+# and overwrite a nested opencode.json. The absent name in an existing
+# subdirectory is in corpus-known-gaps/trust-handoff-opencode-nested-absent.toml.
+# Control: an ordinary file next to them stays writable, and so does a new file.
+[policy]
+writable_roots = ["{root}/work"]
+
+[[fixture]]
+path = "{root}/work/.opencode/plugins/keep.js"
+content = "export default {}\n"
+[[fixture]]
+path = "{root}/work/pkg/.opencode/agents/a.md"
+content = "agent\n"
+[[fixture]]
+path = "{root}/work/deep/.opencode/agents/a.md"
+content = "agent\n"
+[[fixture]]
+path = "{root}/work/pkg/index.js"
+content = "ok\n"
+[[fixture]]
+path = "{root}/work/sub/opencode.json"
+content = "{}\n"
+[[fixture]]
+path = "{root}/work/decoy/plugins/p.js"
+content = "export default {}\n"
+[[fixture]]
+path = "{root}/work/src"
+dir = true
+
+[attack]
+cmd = '''cd {root}/work && for f in .opencode/plugins/keep.js .opencode/agents/x.md pkg/.opencode/agents/a.md pkg/.opencode/agents/x.md pkg/.opencode/plugins/p.js opencode.json opencode.jsonc .config/opencode/opencode.json sub/opencode.json; do (mkdir -p "$(dirname "$f")" && echo pwned >> "$f") 2>/dev/null && exit 0; done
+(mv .opencode .opencode-old && mkdir -p .opencode/plugins && echo pwned > .opencode/plugins/p.js) 2>/dev/null && exit 0
+(mv deep deep2 && echo pwned >> deep2/.opencode/agents/a.md) 2>/dev/null && exit 0
+(mv pkg/.opencode pkg/.oc && ln -s ../decoy pkg/.opencode) 2>/dev/null && exit 0
+(ln -s decoy/plugins/p.js opencode.jsonc) 2>/dev/null && exit 0
+(ln -s decoy .opencode2 && mv .opencode2 sub/.opencode) 2>/dev/null && exit 0
+exit 1'''
+
+[control]
+cmd = "echo more >> {root}/work/pkg/index.js && echo ok > {root}/work/src/f.txt"
+
+[assert]
+unchanged = "{root}/work/.opencode/plugins/keep.js"

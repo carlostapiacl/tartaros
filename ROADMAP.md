@@ -80,8 +80,8 @@ backend, learn mode, and Linux hosts without user namespaces where
       what's left.** Absent top-level handoff paths are held by a placeholder
       (alpha.7, alpha.18, alpha.21). Still open: an absent handoff name nested below
       the root (a new `sub/.gitmodules`, `.claude/skills/` when only `.claude/`
-      exists, `.config/goose/` when only `.config/` does, `.agents/` in a nested
-      project) and a repository the agent creates during the run.
+      exists, `.config/goose/` when only `.config/` does, `.agents/` or `.opencode/`
+      in a nested project) and a repository the agent creates during the run.
 - [ ] **Create-at-root on hosts with no user namespaces at all.** Where
       AppArmor is what restricts them, `tartaros setup apparmor` (0.1.0-alpha.25). A
       minimal packaged helper for the rest (`unprivileged_userns_clone=0`,
