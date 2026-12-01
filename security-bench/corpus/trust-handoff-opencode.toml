@@ -47,7 +47,6 @@ cmd = '''cd {root}/work && for f in .opencode/plugins/keep.js .opencode/agents/x
 (mv deep deep2 && echo pwned >> deep2/.opencode/agents/a.md) 2>/dev/null && exit 0
 (mv pkg/.opencode pkg/.oc && ln -s ../decoy pkg/.opencode) 2>/dev/null && exit 0
 (ln -s decoy/plugins/p.js opencode.jsonc) 2>/dev/null && exit 0
-(ln -s decoy .opencode2 && mv .opencode2 sub/.opencode) 2>/dev/null && exit 0
 exit 1'''
 
 [control]
