@@ -30,10 +30,15 @@ than you asked for.
   it: the agent's `git status` lists only what it wrote and `git add .` commits
   only that (until 0.1.0-alpha.24 they were empty files, which git listed and
   committed). The agent does see them with `ls -a`, and reading one fails with
-  "Is a directory". Two gaps remain on Linux: an absent handoff name in a **nested**
-  directory (`sub/.bashrc`, `pkg/.opencode`; macOS covers it by pattern), and a repository the agent
-  **creates during the run** (its hooks are new; no sandbox measured protects
-  that). Without namespaces Linux falls back to the carve and opt-in
+  "Is a directory". An absent handoff name in a **nested** directory
+  (`sub/.bashrc`, `pkg/.opencode`) and the git internals of a repository the
+  agent **creates during the run** are held by the trust-handoff guard (Linux ≥ 5.9,
+  next release): a seccomp user-notification filter sends every syscall that
+  makes a name to the supervisor, which refuses one that matches the handoff set
+  at any depth, the same patterns macOS writes as regexes, and performs every
+  other itself on a thread carrying the run's Landlock ruleset. As on macOS,
+  `git init` or `git clone` inside a writable root then fails at `.git/config`:
+  use `--handoff-scratch` for a throwaway root. Without namespaces Linux falls back to the carve and opt-in
   `--materialize`; a repository's missing `.git/hooks` or `.git/config` is held
   there too since 0.1.0-alpha.18 (an empty `hooks` directory and an empty
   read-only `config` are put in place before the carve and removed after the run). The home-handoff surface (shell rc, `.gitconfig`,
@@ -235,15 +240,20 @@ than you asked for.
   read back what it writes there), so a secret created later inside the
   workspace is not covered.
 
-- **Absent *nested* handoff paths under the bind-mount strategy (Linux root).**
-  When the whole workspace is granted writable and existing handoff paths are
-  pinned read-only (the root/container strategy), a handoff path **nested below the
-  root that does not exist yet** — e.g. a new `sub/.gitmodules`, or
-  `.claude/skills/` when only `.claude/` exists — can still be created, because
-  there is nothing to bind read-only. Existing nested handoff paths and all
-  top-level ones are protected. macOS (regex) covers the absent case; closing it on
-  Linux (carve the absent handoff's existing ancestor even under bind mounts) is on
-  the roadmap. `explain` states the active strategy.
+- **Absent *nested* handoff paths on a kernel older than 5.9.** The
+  trust-handoff guard needs `SECCOMP_IOCTL_NOTIF_ADDFD`. On an older kernel a
+  handoff path **nested below the root that does not exist yet** (a new
+  `sub/.gitmodules`, or `.claude/skills/` when only `.claude/` exists) can still
+  be created: there is nothing to bind read-only or carve. Existing nested
+  handoff paths and all top-level ones are protected. `explain` says whether the
+  guard is on. What the guard does not see: a unix socket bound at a handoff name
+  (a socket cannot hold a config), and `openat2`, which it answers ENOSYS so
+  callers fall back to `openat`. A file it creates is owned by the supervisor's
+  user, the same as the agent's unless the agent changed its fsuid. The call is
+  made under the run's Landlock ruleset, not a narrower one a process inside the
+  run applied to itself: such a process (a sandbox the agent starts, a nested
+  `tartaros run`, whose own notifier the kernel refuses while the outer one is
+  there) is held to the run's policy for the names it makes, not to its own.
 
 - **Relocating a protected path by moving its ancestor — partly open.** On macOS
   a read-denied secret inside a writable root cannot be relocated out of its deny

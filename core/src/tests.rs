@@ -970,3 +970,69 @@ fn fresh_proc_is_readable_unless_proc_is_isolated_or_denied() {
     p.read_denies.push(PathBuf::from("/proc/self/environ"));
     assert!(!p.fresh_proc_readable(), "a deny inside /proc must not be reopened");
 }
+
+#[test]
+fn handoff_matcher_protects_names_at_any_depth_present_or_not() {
+    // Roots that do not exist resolve to themselves: the matcher is pure.
+    let p = Policy { writable_roots: vec![PathBuf::from("/nx-r/w"), PathBuf::from("/nx-r/w/inner")], ..Default::default() };
+    let m = HandoffMatcher::new(&p);
+    let yes = |s: &str| m.protected(s.as_bytes());
+    // The two `-nested-absent` contracts: goose and OpenCode below a nested dir.
+    assert!(yes("/nx-r/w/sub/.goose"));
+    assert!(yes("/nx-r/w/sub/.goose/recipes/r.yaml"));
+    assert!(yes("/nx-r/w/a/b/.opencode/plugin/p.ts"));
+    assert!(yes("/nx-r/w/a/opencode.json"));
+    assert!(yes("/nx-r/w/.mcp.json"));
+    assert!(yes("/nx-r/w/x/.claude/settings.json"));
+    assert!(yes("/nx-r/w/x/.git/hooks/pre-commit"));
+    assert!(yes("/nx-r/w/x/.git/config"));
+    assert!(yes("/nx-r/w/.git/modules/m/hooks/post-checkout"));
+    assert!(yes("/nx-r/w/.git/modules/m/n/config"));
+    assert!(yes("/nx-r/w/.git/worktrees/wt/commondir"));
+    assert!(yes("/nx-r/w/inner/.vscode/tasks.json"), "a nested root is covered by the outer one");
+    // Ordinary files, ancestors of a name, and look-alikes are not.
+    assert!(!yes("/nx-r/w/src/main.rs"));
+    assert!(!yes("/nx-r/w/x/.claude"));
+    assert!(!yes("/nx-r/w/x/.claude/notes.md"));
+    assert!(!yes("/nx-r/w/x/.git"));
+    assert!(!yes("/nx-r/w/x/.git/objects/ab/cd"));
+    assert!(!yes("/nx-r/w/.git/modules/config"), "config needs a module dir between");
+    assert!(!yes("/nx-r/w/.git/worktrees/wt/HEAD"));
+    assert!(!yes("/nx-r/w/x/.goose-notes"));
+    assert!(!yes("/nx-r/w/x/my.mcp.json"));
+    assert!(!yes("/nx-r/wx/.goose"), "a shared prefix is not the root");
+    assert!(!yes("/elsewhere/.goose"), "outside every root Landlock decides");
+}
+
+#[test]
+fn handoff_matcher_holds_protected_marks_ancestors_only() {
+    let p = Policy { writable_roots: vec![PathBuf::from("/nx-r/w")], ..Default::default() };
+    let m = HandoffMatcher::new(&p);
+    let holds = |s: &str| m.holds_protected(s.as_bytes());
+    assert!(holds("/nx-r/w/x/.claude"));
+    assert!(holds("/nx-r/w/.git"));
+    assert!(holds("/nx-r/w/a/.github"));
+    assert!(holds("/nx-r/w/.config"));
+    assert!(holds("/nx-r/w/.git/modules/m"));
+    assert!(holds("/nx-r/w/.git/worktrees/wt"));
+    assert!(!holds("/nx-r/w/src"));
+    assert!(!holds("/nx-r/w/.goose"), "a name itself is protected, not merely an ancestor");
+    assert!(!holds("/nx-r/w/.git/objects"));
+}
+
+#[test]
+fn handoff_matcher_honours_allow_exempt_and_home() {
+    let p = Policy {
+        writable_roots: vec![PathBuf::from("/nx-r/w")],
+        handoff_allow: vec![".vscode".into()],
+        handoff_exempt: vec![PathBuf::from("/nx-r/w/node_modules")],
+        ..Default::default()
+    };
+    let m = HandoffMatcher::new(&p);
+    assert!(!m.protected(b"/nx-r/w/.vscode/settings.json"), "an opened name is open");
+    assert!(m.protected(b"/nx-r/w/.idea/x"));
+    assert!(!m.protected(b"/nx-r/w/node_modules/pkg/.github/workflows/ci.yml"));
+    assert!(!m.protected(b"/nx-r/w/.bashrc"));
+    let h = HandoffMatcher::new(&Policy { writable_roots: vec![PathBuf::from("/nx-r/w")], protect_home_handoff: true, ..Default::default() });
+    assert!(h.protected(b"/nx-r/w/sub/.bashrc"));
+}

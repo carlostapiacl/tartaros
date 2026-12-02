@@ -471,3 +471,130 @@ pub(crate) fn dedup(rules: &mut Vec<FsRule>) {
     rules.sort_by(|a, b| a.path.cmp(&b.path).then((a.access as u8).cmp(&(b.access as u8))));
     rules.dedup();
 }
+
+/// The trust-handoff set as a path test, for a backend that sees each name the
+/// agent creates (Linux: the seccomp-notify guard). The same set, at any depth
+/// under a writable root, that the macOS profile writes as regexes
+/// (`^<root>(/.*)?/<name>(/.*)?$` and the git internals), so the two backends
+/// refuse the same paths, present or not.
+///
+/// Paths are compared as bytes, never as lossy strings, and are expected real
+/// (resolved): the caller resolves the parent directory of a new name before
+/// asking.
+#[derive(Debug, Clone)]
+pub struct HandoffMatcher {
+    /// Resolved writable roots, shortest first: the first that holds a path is
+    /// its outermost root, and an any-depth pattern under it covers every
+    /// root nested inside.
+    roots: Vec<Vec<u8>>,
+    /// Resolved `handoff_exempt` and `handoff_scratch` directories.
+    open: Vec<Vec<u8>>,
+    /// Every protected name, as components (`.claude/settings.json` → 2).
+    names: Vec<Vec<Vec<u8>>>,
+    /// The first component of every name, plus `.git`: a component that is not
+    /// one of these cannot start a match, so most paths are settled by one set
+    /// lookup per component.
+    first: std::collections::HashSet<Vec<u8>>,
+}
+
+impl HandoffMatcher {
+    pub fn new(policy: &Policy) -> Self {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = |p: &Path| {
+            let b = resolve_best_effort(p).as_os_str().as_bytes().to_vec();
+            if b.len() > 1 && b.ends_with(b"/") { b[..b.len() - 1].to_vec() } else { b }
+        };
+        let mut roots: Vec<Vec<u8>> = policy.writable_roots.iter().map(|r| bytes(r)).collect();
+        roots.sort_by_key(|r| r.len());
+        roots.dedup();
+        let open = policy.handoff_open().map(|e| bytes(e)).collect();
+        let mut list: Vec<&str> = policy.handoff_config_names();
+        list.extend(HANDOFF_GIT_NAMES);
+        if policy.protect_home_handoff {
+            list.extend(HANDOFF_HOME_NAMES);
+        }
+        let names: Vec<Vec<Vec<u8>>> = list.iter().map(|n| n.split('/').map(|c| c.as_bytes().to_vec()).collect()).collect();
+        let mut first: std::collections::HashSet<Vec<u8>> = names.iter().map(|n| n[0].clone()).collect();
+        first.insert(b".git".to_vec());
+        HandoffMatcher { roots, open, names, first }
+    }
+
+    /// Whether any writable root exists to guard.
+    pub fn is_empty(&self) -> bool {
+        self.roots.is_empty()
+    }
+
+    /// The components of `p` below its outermost writable root, or None when it
+    /// is in no root (Landlock already refuses a write there) or in a directory
+    /// opened with `handoff_exempt`/`handoff_scratch`.
+    fn below<'a>(&self, p: &'a [u8]) -> Option<Vec<&'a [u8]>> {
+        let under = |dir: &[u8]| dir == b"/" || (p.starts_with(dir) && (p.len() == dir.len() || p[dir.len()] == b'/'));
+        let root = self.roots.iter().find(|r| under(r))?;
+        if self.open.iter().any(|e| under(e)) {
+            return None;
+        }
+        let rest = if root.as_slice() == b"/" { p } else { &p[root.len()..] };
+        Some(rest.split(|b| *b == b'/').filter(|c| !c.is_empty()).collect())
+    }
+
+    /// Is `p` a trust-handoff path, or inside one? Writing, creating or
+    /// renaming onto it is refused.
+    pub fn protected(&self, p: &[u8]) -> bool {
+        let Some(c) = self.below(p) else { return false };
+        let n = c.len();
+        for i in 0..n {
+            if !self.first.contains(c[i]) {
+                continue;
+            }
+            if self.names.iter().any(|name| n - i >= name.len() && name.iter().zip(&c[i..]).all(|(a, b)| a.as_slice() == *b)) {
+                return true;
+            }
+            if c[i] == b".git" && i + 1 < n {
+                let rest = &c[i + 2..];
+                match c[i + 1] {
+                    // .git/modules/<…>/hooks(/…)? and .git/modules/<…>/config
+                    b"modules" => {
+                        if rest.iter().skip(1).any(|x| *x == b"hooks") || (rest.len() >= 2 && rest[rest.len() - 1] == b"config") {
+                            return true;
+                        }
+                    }
+                    // .git/worktrees/<name>/{config.worktree,commondir}
+                    b"worktrees" => {
+                        if rest.len() == 2 && HANDOFF_WORKTREE_NAMES.iter().any(|w| w.as_bytes() == rest[1]) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    /// Could `p` become a trust-handoff path by what is put below it? True for
+    /// an ancestor of a name (`.claude`, `.git`, `.github`, `.config`) and for
+    /// the git internals that hold one (`.git/modules/x`, `.git/worktrees/x`).
+    /// A directory may be MADE there (it is empty: what goes in it is checked
+    /// name by name), but a symlink or a directory renamed onto one would bring
+    /// its contents, or a redirection, along unchecked.
+    pub fn holds_protected(&self, p: &[u8]) -> bool {
+        let Some(c) = self.below(p) else { return false };
+        let n = c.len();
+        for i in 0..n {
+            if !self.first.contains(c[i]) {
+                continue;
+            }
+            let tail = &c[i..];
+            if self.names.iter().any(|name| tail.len() < name.len() && name.iter().zip(tail).all(|(a, b)| a.as_slice() == *b)) {
+                return true;
+            }
+            if c[i] == b".git" && tail.len() >= 3 && (tail[1] == b"modules" || (tail[1] == b"worktrees" && tail.len() == 3)) {
+                return true;
+            }
+            if c[i] == b".git" && tail.len() == 2 && (tail[1] == b"modules" || tail[1] == b"worktrees") {
+                return true;
+            }
+        }
+        false
+    }
+}

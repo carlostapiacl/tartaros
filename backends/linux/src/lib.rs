@@ -29,6 +29,8 @@ mod seccomp;
 #[cfg(target_os = "linux")]
 mod metanotify;
 #[cfg(target_os = "linux")]
+mod handoffguard;
+#[cfg(target_os = "linux")]
 mod namespace;
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -527,6 +529,21 @@ pub fn absent_handoff_held(policy: &Policy, p: &std::path::Path) -> bool {
         return at_top || p.components().any(|c| c.as_os_str() == ".git");
     }
     policy.materialize_absent_handoff && policy.handoff_placeholders().iter().any(|h| resolve_best_effort(h) == p)
+}
+
+/// Does the trust-handoff guard refuse making `path` (`tartaros why`)? A
+/// handoff name at any depth under a writable root, present or not, when the
+/// guard is on for this run.
+#[cfg(target_os = "linux")]
+pub fn handoff_guard_denies(policy: &Policy, path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if !handoff_guard_on(policy) {
+        return None;
+    }
+    let real = tartaros_core::resolve_best_effort(path);
+    tartaros_core::HandoffMatcher::new(policy)
+        .protected(real.as_os_str().as_bytes())
+        .then(|| format!("trust-handoff: {} is a handoff name, refused at any depth by the guard", real.display()))
 }
 
 /// A write the policy allows that this run's carve still denies, and why: the
@@ -1328,12 +1345,27 @@ fn confined_command(
     // Without a mount namespace nothing outside the roots is read-only, and
     // Landlock does not mediate chmod/chown/utimes/xattrs: the supervisor does
     // (metanotify.rs), against the same write grants Landlock gets.
-    let meta = if ns_capable {
+    // The trust-handoff guard (handoffguard.rs): every name the agent makes
+    // under a writable root is checked against the handoff patterns, which
+    // Landlock cannot express for a name that did not exist at launch. Its
+    // executors carry a descriptor on this run's ruleset.
+    let guard = if handoff_guard_on(policy) {
+        let ruleset = created
+            .as_ref()
+            .and_then(|r| r.try_clone().ok())
+            .and_then(Option::<std::os::fd::OwnedFd>::from)
+            .ok_or_else(|| err("handoff guard: cannot share the Landlock ruleset".into()))?;
+        Some(handoffguard::Setup { matcher: tartaros_core::HandoffMatcher::new(policy), ruleset })
+    } else {
+        None
+    };
+    let guarded = guard.is_some();
+    let meta = if ns_capable && !guarded {
         None
     } else {
         let ch = metanotify::channel().map_err(|e| err(format!("metadata notifier: {e}")))?;
-        metanotify::serve(ch.parent, write_grants.iter().map(|g| tartaros_core::resolve_best_effort(g)).collect());
-        Some((metanotify::compile(), ch.child))
+        metanotify::serve(ch.parent, write_grants.iter().map(|g| tartaros_core::resolve_best_effort(g)).collect(), guard);
+        Some((metanotify::compile(!ns_capable, guarded), ch.child))
     };
     let seccomp_progs = seccomp::compile_all(deny_unix, harden_syscalls, restrict_net, no_net_grant, meta.is_some())
         .map_err(|e| err(format!("seccomp compile: {e}")))?;
@@ -1554,6 +1586,17 @@ fn confined_command(
         });
     }
     Ok((cmd, placeholders, mount_targets))
+}
+
+/// Whether this run gets the trust-handoff guard: the handoff set applies,
+/// there is a writable root, and the kernel has `SECCOMP_IOCTL_NOTIF_ADDFD`.
+/// `TARTAROS_HANDOFF_GUARD=off` turns it off (measurement only, in this branch).
+#[cfg(target_os = "linux")]
+fn handoff_guard_on(policy: &Policy) -> bool {
+    policy.trust_handoff_on()
+        && !policy.writable_roots.is_empty()
+        && std::env::var_os("TARTAROS_HANDOFF_GUARD").is_none_or(|v| v != "off")
+        && handoffguard::supported()
 }
 
 /// Apply one `setrlimit` (cur=max=limit) when a limit is set. Returns an io error
@@ -1810,7 +1853,14 @@ pub fn enforcement_report(policy: &Policy) -> Vec<String> {
     out.push(if ns_capable {
         "outside the writable roots: READ-ONLY mounts (chmod, utimes, xattrs refused too); absent handoff paths blocked by read-only placeholders; read-denied dirs hidden".into()
     } else {
-        "outside the writable roots: Landlock only (chmod, utimes and xattrs are not mediated; absent handoff paths can be created — no namespaces on this host)".into()
+        "outside the writable roots: Landlock only (chmod, utimes and xattrs are not mediated; absent top-level handoff paths can be created unless the guard below is on — no namespaces on this host)".into()
+    });
+    out.push(if handoff_guard_on(policy) {
+        "trust-handoff names made during the run: CHECKED at any depth (seccomp-notify guard; the macOS patterns)".into()
+    } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() {
+        "trust-handoff names made during the run: NOT CHECKED below the top level (the guard needs Linux >= 5.9)".into()
+    } else {
+        "trust-handoff names made during the run: not checked".into()
     });
     out.push(if ns_capable {
         "/dev/shm: PRIVATE (fresh tmpfs in the run's mount namespace)".into()

@@ -7,6 +7,12 @@ use std::process::Command;
 
 const BIN: &str = env!("CARGO_BIN_EXE_tartaros");
 
+/// Whether this host runs the trust-handoff guard (Linux >= 5.9), as `explain` says.
+fn guard_on() -> bool {
+    let out = Command::new(BIN).args(["explain", "--write", "/tmp"]).output().unwrap();
+    String::from_utf8_lossy(&out.stdout).contains("made during the run: CHECKED")
+}
+
 #[test]
 fn why_says_what_the_sandbox_does() {
     let dir = std::env::temp_dir().join(format!("tartaros-why-{}", std::process::id()));
@@ -22,9 +28,10 @@ fn why_says_what_the_sandbox_does() {
         ("src/secret/x", false, "write-denied"),
         (".git/hooks/pre-commit", false, ".git/hooks"),
         ("pkg/.vscode/settings.json", false, ".vscode"),
-        // Linux and Windows do not hold a new name in a nested directory
-        // (docs/limits.md); `why` says that, and the run agrees either way.
-        ("sub/.gitattributes", cfg!(not(target_os = "macos")), ".gitattributes"),
+        // Windows does not hold a new name in a nested directory, nor Linux
+        // without the trust-handoff guard (docs/limits.md); `why` says that,
+        // and the run agrees either way.
+        ("sub/.gitattributes", cfg!(target_os = "windows") || (cfg!(target_os = "linux") && !guard_on()), ".gitattributes"),
         ("vendor/pkg/.git/hooks/a", true, "--handoff-exempt"),
     ];
     for (rel, allowed, word) in cases {

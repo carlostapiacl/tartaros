@@ -70,7 +70,10 @@ fn trapped() -> Vec<i64> {
 /// The filter, built in the parent (no allocation after fork).
 pub(crate) struct Filter(Vec<libc::sock_filter>);
 
-pub(crate) fn compile() -> Filter {
+/// `meta`: the metadata syscalls above (no mount namespace). `guard`: the
+/// name-making syscalls of the trust-handoff guard (handoffguard.rs). One
+/// filter for both: a process can hold only one notification listener.
+pub(crate) fn compile(meta: bool, guard: bool) -> Filter {
     const LD: u16 = (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16;
     const JEQ: u16 = (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16;
     const JGE: u16 = (libc::BPF_JMP | libc::BPF_JGE | libc::BPF_K) as u16;
@@ -85,9 +88,37 @@ pub(crate) fn compile() -> Filter {
         ins(JGE, 0, 1, 0x4000_0000),
         ins(RET, 0, 0, eperm), // x32
     ];
-    for nr in trapped() {
-        p.push(ins(JEQ, 0, 1, nr as u32));
-        p.push(ins(RET, 0, 0, libc::SECCOMP_RET_USER_NOTIF));
+    const JSET: u16 = (libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K) as u16;
+    let notif = libc::SECCOMP_RET_USER_NOTIF;
+    if meta {
+        for nr in trapped() {
+            p.push(ins(JEQ, 0, 1, nr as u32));
+            p.push(ins(RET, 0, 0, notif));
+        }
+    }
+    if guard {
+        use crate::handoffguard::Trap;
+        for t in crate::handoffguard::traps() {
+            match t {
+                Trap::Always(nr) => {
+                    p.push(ins(JEQ, 0, 1, nr as u32));
+                    p.push(ins(RET, 0, 0, notif));
+                }
+                Trap::Enosys(nr) => {
+                    p.push(ins(JEQ, 0, 1, nr as u32));
+                    p.push(ins(RET, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+                }
+                // Only with O_CREAT: a plain open never leaves the kernel. The
+                // low word of args[i] (little-endian) holds the flags.
+                Trap::IfCreate(nr, arg) => {
+                    p.push(ins(JEQ, 0, 4, nr as u32));
+                    p.push(ins(LD, 0, 0, 16 + 8 * arg));
+                    p.push(ins(JSET, 0, 1, libc::O_CREAT as u32));
+                    p.push(ins(RET, 0, 0, notif));
+                    p.push(ins(RET, 0, 0, libc::SECCOMP_RET_ALLOW));
+                }
+            }
+        }
     }
     p.push(ins(RET, 0, 0, libc::SECCOMP_RET_ALLOW));
     Filter(p)
@@ -119,7 +150,15 @@ pub(crate) unsafe fn install_in_child(f: &Filter, sock: RawFd) -> std::io::Resul
         &prog as *const libc::sock_fprog,
     ) as RawFd;
     if listener < 0 {
-        return Err(std::io::Error::last_os_error());
+        let e = std::io::Error::last_os_error();
+        // A tartaros run inside another one: the kernel allows one listener
+        // per filter chain (EBUSY), and the outer run's already mediates these
+        // syscalls for every process below it. Go on without ours.
+        if e.raw_os_error() == Some(libc::EBUSY) {
+            libc::close(sock);
+            return Ok(());
+        }
+        return Err(e);
     }
     let mut byte = [0u8; 1];
     let mut iov = libc::iovec { iov_base: byte.as_mut_ptr() as *mut libc::c_void, iov_len: 1 };
@@ -146,11 +185,13 @@ pub(crate) unsafe fn install_in_child(f: &Filter, sock: RawFd) -> std::io::Resul
 
 /// In the parent: wait for the listener on a thread and serve it until every
 /// process of the run is gone. `grants` are the run's Landlock write grants.
-pub(crate) fn serve(parent: OwnedFd, grants: Vec<PathBuf>) {
+pub(crate) fn serve(parent: OwnedFd, grants: Vec<PathBuf>, guard: Option<crate::handoffguard::Setup>) {
     let _ = std::thread::Builder::new().name("tartaros-meta".into()).spawn(move || {
         drop_thread_capabilities();
         let Some(listener) = receive(&parent) else { return };
         drop(parent);
+        let listener = std::sync::Arc::new(listener);
+        let mut guard = guard.map(|g| crate::handoffguard::Guard::start(g, listener.clone()));
         let s = Server { grants };
         loop {
             let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -168,7 +209,13 @@ pub(crate) fn serve(parent: OwnedFd, grants: Vec<PathBuf>) {
             if unsafe { libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_RECV, &mut req) } != 0 {
                 continue; // the caller died before we read it (ENOENT), or EINTR
             }
-            let error = s.handle(listener.as_raw_fd(), &req);
+            let error = match guard.as_mut() {
+                Some(g) if crate::handoffguard::serves(req.data.nr as i64) => match g.handle(listener.as_raw_fd(), &req) {
+                    Some(e) => e,
+                    None => continue, // an executor answers it
+                },
+                _ => s.handle(listener.as_raw_fd(), &req),
+            };
             let mut resp = libc::seccomp_notif_resp { id: req.id, val: 0, error, flags: 0 };
             unsafe { libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
         }
@@ -197,7 +244,7 @@ fn receive(sock: &OwnedFd) -> Option<OwnedFd> {
 }
 
 /// Capabilities are per thread: this one serves with none in its effective set.
-fn drop_thread_capabilities() {
+pub(crate) fn drop_thread_capabilities() {
     #[repr(C)]
     struct Header {
         version: u32,

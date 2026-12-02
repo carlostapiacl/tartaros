@@ -7,6 +7,22 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 
+- **Linux holds absent trust-handoff names at any depth (the trust-handoff
+  guard).** Landlock grants a directory with everything below it, so an agent
+  could create `sub/.goose/…`, `pkg/.opencode/…` or a new repository's
+  `.git/hooks` where no file existed at launch. A seccomp user-notification
+  filter now sends the supervisor every syscall that makes a name (`openat` and
+  `open` only with `O_CREAT`, tested in the filter; `mkdir`, `mknod`, `symlink`,
+  `link`, `rename`, `creat`); the supervisor resolves the parent from the
+  agent's own cwd, dirfd or root, refuses a name the handoff set covers (the
+  patterns the macOS profile writes as regexes) and performs every other on a
+  thread that carries the run's Landlock ruleset, handing an opened file back
+  with `SECCOMP_IOCTL_NOTIF_ADDFD`. Never `CONTINUE`. Needs Linux 5.9; `explain`
+  reports it. `openat2` answers ENOSYS (callers fall back to `openat`). As on
+  macOS, `git init` inside a writable root fails at `.git/config`. Corpus
+  contracts `trust-handoff-goose-nested-absent` and
+  `trust-handoff-opencode-nested-absent` (por confirmar). Cost (por confirmar).
+
 - **OpenCode's project surfaces join the trust-handoff set:** `.opencode`,
   `opencode.json`, `opencode.jsonc` and `.config/opencode`, at any depth. OpenCode
   loads `.opencode/` (plugins it runs, agents, commands, skills, config) and

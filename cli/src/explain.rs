@@ -85,6 +85,11 @@ pub(crate) fn cmd_why(opts: &[String]) -> ! {
         Some(carve) => (false, carve),
         None => (allowed, why),
     };
+    #[cfg(target_os = "linux")]
+    let (allowed, why) = match (allowed && write).then(|| tartaros_linux::handoff_guard_denies(&p, &path)).flatten() {
+        Some(guard) => (false, guard),
+        None => (allowed, why),
+    };
     println!("{} {}: {} ({why})", if write { "write" } else { "read" }, path.display(), if allowed { "allowed" } else { "denied" });
     exit(if allowed { 0 } else { 1 });
 }
