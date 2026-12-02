@@ -5,6 +5,64 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`.git/commondir` is a trust-handoff name (Linux, macOS; critical).** git
+  reads `$GIT_DIR/commondir` in every gitdir, not only in a linked worktree's,
+  and when it is there takes the config and the hooks from the directory it
+  names. Only `.git/worktrees/<name>/commondir` was held, so an agent could
+  write `.git/commondir` in an existing repository, point it at a directory with
+  a `core.fsmonitor` config, and the user's next `git status` ran the command
+  outside the box. Measured with 0.1.0-alpha.30's rules on Linux 7.1 and with
+  0.1.0-alpha.28 on macOS 15.7.9. It is now denied at any depth, present or not. Where Linux
+  holds an absent one with a placeholder, the placeholder holds `.` (the gitdir
+  itself, what git uses when there is none): git refuses to run on an empty
+  `commondir`. Windows does not hold an absent one, as with `.git/config`.
+  Scenario `trust-handoff-git-commondir`.
+- **Linux: `git init` and `git clone` work inside a writable root, and a
+  repository made during the run is still held.** The trust-handoff guard
+  refused `.git/config` and `.git/hooks` at any depth, so both commands failed
+  (sandbox-conformance reads `trust-handoff-repo-created-in-run` as a broken
+  control). The guard now records every `.git` directory it makes. In one of
+  them, `hooks/` may be made and hold `*.sample` files, which git never runs.
+  `config` gets in only the way git writes it, a lock file renamed onto it, and
+  only when every key is one `git init`, `git clone` or a person setting up a
+  repository writes (`core` format keys, `remote.*` URLs and refspecs,
+  `branch.*` upstreams, `user.name`/`email`, `extensions.objectformat` and
+  `refstorage`, among others). `core.fsmonitor`, `core.hooksPath`,
+  `include.path`, `remote.*.uploadpack`, a URL (or a branch's `remote`) whose
+  scheme git hands to a `git-remote-<scheme>` helper, and every other key are
+  refused, and so is a line this check does not read exactly as git would. Also
+  refused: `extensions.partialclone`, with which `git log -p` in the user's
+  editor would fetch from a remote the agent named; a partial clone
+  (`--filter`) fails. The refusal names the key on stderr. The guard writes the
+  checked text into a new file of its own and renames it onto `config`
+  atomically, so a descriptor the agent kept on the lock file does not reach the
+  config, and every later open of it for writing is refused by name.
+  A repository that existed before the run is unchanged: its `.git/config` and
+  `.git/hooks` stay closed. macOS is unchanged: Seatbelt has no step that could
+  read the config before it lands, so `git init` still fails there.
+- **Linux: a `.git` may only be made as a directory.** `git init
+  --separate-git-dir` writes a `.git` file (`gitdir: <path>`) pointing at a git
+  dir with no `.git` in its path, so no pattern held its config or hooks, and a
+  trusted git in that directory would run them. The guard refuses a `.git` made
+  as a file, a device, a link or by a rename, and a `.git` renamed away. `--separate-git-dir` now fails;
+  `git worktree add` and submodules made in the run already did.
+
+### Changed
+
+- **Linux: an open for writing goes to the guard, not only one that creates.**
+  The filter now sends `open`/`openat` with `O_WRONLY`, `O_RDWR` or `O_TRUNC`
+  as well as `O_CREAT`, and `truncate`: a file the guard let in must not be
+  rewritten through a write-open of its existing name. The guard refuses a
+  reopen through `/proc/self/fd` and a hard link whose object is a protected
+  file. An open for reading still never leaves the kernel. Cost: about 60 µs
+  more per open of an existing file for writing without `O_CREAT`, which is
+  uncommon (an editor saving in place, a database). The guard makes such an
+  open itself, so a session leader that opens a terminal without `O_NOCTTY`
+  does not get it as its controlling terminal; `forkpty` and `login_tty` set
+  it with `TIOCSCTTY` and are not affected.
+
 ## [0.1.0-alpha.30] — 2026-12-02
 
 The `v0.1.0-alpha.29` tag has no release: its Windows build failed, and the fix

@@ -541,9 +541,21 @@ pub fn handoff_guard_denies(policy: &Policy, path: &std::path::Path) -> Option<S
         return None;
     }
     let real = tartaros_core::resolve_best_effort(path);
-    tartaros_core::HandoffMatcher::new(policy)
-        .protected(real.as_os_str().as_bytes())
-        .then(|| format!("trust-handoff: {} is a handoff name, refused at any depth by the guard", real.display()))
+    let m = tartaros_core::HandoffMatcher::new(policy);
+    let bytes = real.as_os_str().as_bytes();
+    if real.file_name().is_some_and(|n| n == ".git") && m.guards(bytes) {
+        return Some(format!("trust-handoff: {} may be made only as a directory (a .git file would point git elsewhere)", real.display()));
+    }
+    m.protected(bytes).then(|| {
+        let note = if real.ends_with(".git/config") {
+            "; in a repository made during the run, git's own write of it is let in when its keys pass the check"
+        } else if real.parent().is_some_and(|p| p.ends_with(".git/hooks")) {
+            "; in a repository made during the run, *.sample files are let in"
+        } else {
+            ""
+        };
+        format!("trust-handoff: {} is a handoff name, refused at any depth by the guard{note}", real.display())
+    })
 }
 
 /// A write the policy allows that this run's carve still denies, and why: the
@@ -604,7 +616,9 @@ impl Placeholders {
 impl Drop for Placeholders {
     fn drop(&mut self) {
         for p in &self.0 {
-            if std::fs::symlink_metadata(p).map(|m| m.is_file() && m.len() == 0).unwrap_or(false) {
+            // A `.git/commondir` placeholder holds `.` (see create_placeholders).
+            let untouched = |m: std::fs::Metadata| m.is_file() && (m.len() == 0 || (m.len() == 1 && p.file_name().is_some_and(|n| n == "commondir") && std::fs::read(p).is_ok_and(|b| b == b".")));
+            if std::fs::symlink_metadata(p).map(untouched).unwrap_or(false) {
                 let _ = std::fs::remove_file(p);
             } else if std::fs::symlink_metadata(p).map(|m| m.is_dir()).unwrap_or(false) {
                 let _ = std::fs::remove_dir(p); // only if still empty
@@ -781,8 +795,15 @@ fn create_placeholders(policy: &Policy, absent_denies: &[PathBuf]) -> Result<(Pl
         // it is bound read-only. In a repository's git internals, where git reads
         // what it finds and never lists it, an empty file as before.
         let in_git = p.components().any(|c| c.as_os_str() == ".git");
+        // Except `.git/commondir`: git refuses to run on an empty one ("failed
+        // to read"), and one that holds `.` names the gitdir itself, which is
+        // what git uses when there is none.
+        let commondir = p.file_name().is_some_and(|n| n == "commondir") && p.parent().and_then(|d| d.file_name()).is_some_and(|n| n == ".git");
         let created = if in_git {
-            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o444).open(&p).map(|_| ())
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o444).open(&p).and_then(|mut f| {
+                use std::io::Write;
+                if commondir { f.write_all(b".") } else { Ok(()) }
+            })
         } else {
             std::fs::create_dir(&p)
         };

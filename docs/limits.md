@@ -36,9 +36,19 @@ than you asked for.
   next release): a seccomp user-notification filter sends every syscall that
   makes a name to the supervisor, which refuses one that matches the handoff set
   at any depth, the same patterns macOS writes as regexes, and performs every
-  other itself on a thread carrying the run's Landlock ruleset. As on macOS,
-  `git init` or `git clone` inside a writable root then fails at `.git/config`:
-  use `--handoff-scratch` for a throwaway root. The guard costs about 60 µs per
+  other itself on a thread carrying the run's Landlock ruleset. A repository
+  the agent makes during the run gets `*.sample` hooks and a `.git/config` that
+  holds only the keys `git init` and `git clone` write, checked before the guard
+  writes it, so `git init`, `git clone` and `git commit` work there and
+  `core.fsmonitor`, `core.hooksPath` or a hook is refused (next release). What
+  needs a key outside that set fails in such a repository: a partial clone
+  (`--filter`), `sparse-checkout` where it turns on `extensions.worktreeConfig`,
+  `git config` of anything else. A `.git` file (`gitdir:`) cannot be made, so
+  `--separate-git-dir`, `git worktree add` and submodules made in the run fail.
+  A repository made in a `--handoff-scratch` root and moved into another root
+  is not one the guard made: its config stays closed. On macOS `git init` or `git clone`
+  inside a writable root still fails at `.git/config`: use `--handoff-scratch`
+  for a throwaway root. The guard costs about 60 µs per
   file, directory or rename made, and nothing measurable on reads; a build that
   makes many thousands of files can turn it off with `--allow-nested-handoff`
   (`protect_nested_handoff = false`), which leaves the nested absent names open

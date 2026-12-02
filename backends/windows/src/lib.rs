@@ -166,7 +166,7 @@ fn read_denied(denies: &[PathBuf], allows: &[PathBuf], p: &Path) -> bool {
 /// Scope, to stay out of every subdirectory: the names directly in a writable
 /// root or in a git repo's root, a repo's `.git/hooks`, a `.git` pointer's
 /// gitdir `hooks`, and a nested name whose first component already exists
-/// (`.claude/agents` when `.claude` does). `.git/config` is never held (a
+/// (`.claude/agents` when `.claude` does). `.git/config` and `.git/commondir` are never held (a
 /// directory there would break git). Nothing is created through a symlink or
 /// outside a writable root. Not covered: a new name in an arbitrary
 /// subdirectory, such as `sub/.gitattributes`.
@@ -180,7 +180,8 @@ pub fn placeholder_plan(policy: &Policy) -> Vec<PathBuf> {
             continue;
         }
         let wanted = match names.iter().find(|n| p.ends_with(n)) {
-            Some(&".git/config") => false,
+            // A directory at `commondir` stops git as surely ("failed to read").
+            Some(&".git/config") | Some(&".git/commondir") => false,
             Some(n) => {
                 let depth = Path::new(n).components().count();
                 let base: PathBuf = p.ancestors().nth(depth).map(Path::to_path_buf).unwrap_or_default();

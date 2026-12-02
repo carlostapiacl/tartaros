@@ -108,12 +108,13 @@ pub(crate) fn compile(meta: bool, guard: bool) -> Filter {
                     p.push(ins(JEQ, 0, 1, nr as u32));
                     p.push(ins(RET, 0, 0, libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
                 }
-                // Only with O_CREAT: a plain open never leaves the kernel. The
-                // low word of args[i] (little-endian) holds the flags.
-                Trap::IfCreate(nr, arg) => {
+                // Only an open that makes a name or writes: one for reading
+                // never leaves the kernel. The low word of args[i]
+                // (little-endian) holds the flags.
+                Trap::IfWrite(nr, arg) => {
                     p.push(ins(JEQ, 0, 4, nr as u32));
                     p.push(ins(LD, 0, 0, 16 + 8 * arg));
-                    p.push(ins(JSET, 0, 1, libc::O_CREAT as u32));
+                    p.push(ins(JSET, 0, 1, crate::handoffguard::WRITE_FLAGS));
                     p.push(ins(RET, 0, 0, notif));
                     p.push(ins(RET, 0, 0, libc::SECCOMP_RET_ALLOW));
                 }

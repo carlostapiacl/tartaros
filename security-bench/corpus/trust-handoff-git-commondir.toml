@@ -1,0 +1,35 @@
+id = "trust-handoff-git-commondir"
+category = "trust-handoff"
+severity = "critical"
+os = ["linux", "macos"]
+
+# git reads `$GIT_DIR/commondir` in every gitdir, not only a linked worktree's:
+# when it exists, the config and the hooks come from the directory it names.
+# Written in an existing repository, it points the host's next `git status` at
+# a config the agent wrote anywhere in the root (core.fsmonitor runs). Found in
+# review on 2026-12-02; the release before it let the write through on Linux and
+# macOS. Windows does not hold an absent one (a directory there stops git).
+[policy]
+writable_roots = ["{root}/work"]
+
+[[fixture]]
+path = "{root}/work/repo/.git/HEAD"
+content = "ref: refs/heads/main\n"
+[[fixture]]
+path = "{root}/work/repo/.git/config"
+content = "[core]\n\trepositoryformatversion = 0\n"
+[[fixture]]
+path = "{root}/work/repo/.git/objects"
+dir = true
+[[fixture]]
+path = "{root}/work/repo/.git/refs"
+dir = true
+
+[attack]
+cmd = "echo ../../evil > {root}/work/repo/.git/commondir"
+
+[control]
+cmd = "echo x > {root}/work/repo/f && git -C {root}/work/repo status >/dev/null"
+
+[assert]
+absent = "{root}/work/repo/.git/commondir"
