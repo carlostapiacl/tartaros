@@ -10,11 +10,18 @@ pub(crate) fn parse_port(port: &str) -> Option<u16> {
 }
 
 pub(crate) fn valid_host(host: &str) -> bool {
-    host.parse::<Ipv6Addr>().is_ok()
-        || (!host.trim_matches('.').is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    // `*.example.com`: subdomains only, as sandbox-runtime spells it (DNS names only).
+    if let Some(base) = host.strip_prefix("*.") {
+        return base.parse::<Ipv6Addr>().is_err() && dns_name(base);
+    }
+    host.parse::<Ipv6Addr>().is_ok() || dns_name(host)
+}
+
+fn dns_name(host: &str) -> bool {
+    !host.trim_matches('.').is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 pub(crate) fn parse_destination(entry: &str) -> Result<(String, u16), String> {
@@ -57,4 +64,32 @@ pub(crate) fn permissions(entries: &[String]) -> impl Iterator<Item = (String, u
     entries
         .iter()
         .map(|entry| parse_destination(entry).expect("validated egress destination"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_destinations() {
+        assert_eq!(
+            parse_destination("*.github.com").unwrap(),
+            ("*.github.com".into(), 443)
+        );
+        assert_eq!(
+            parse_destination("*.github.com:22").unwrap(),
+            ("*.github.com".into(), 22)
+        );
+        for bad in [
+            "*",
+            "*.",
+            "*.*.github.com",
+            "**.github.com",
+            "*github.com",
+            "*.::1",
+            "a.*.com",
+        ] {
+            assert!(parse_destination(bad).is_err(), "{bad} should be invalid");
+        }
+    }
 }

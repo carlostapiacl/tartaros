@@ -25,7 +25,7 @@ tartaros run [options] -- <command> [args...]
 | option | meaning |
 |---|---|
 | `--port N` | allow loopback TCP to this port (repeatable) |
-| `--allow-domain HOST[:PORT]` | allow a host and port through the egress broker, with SSRF checks. Default port 443. Repeatable. A leading dot includes subdomains. |
+| `--allow-domain HOST[:PORT]` | allow a host and port through the egress broker, with SSRF checks. Default port 443. Repeatable. A leading dot includes subdomains; `*.example.com` matches only subdomains, as in sandbox-runtime. |
 | `--ssh-key PATH` | Load a key into a run-private agent. Repeatable. Encrypted keys require a TTY. On Linux, also needs `--allow-unix`. |
 | `--ssh-agent` | Forward the launcher agent socket and make all of its keys usable. On Linux, also needs `--allow-unix`. |
 | `--ssh-known-hosts FILE` | Copy this file for strict host verification. Defaults to `~/.ssh/known_hosts`. |
