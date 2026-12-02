@@ -5,6 +5,11 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.32] — 2026-12-02
+
+The `v0.1.0-alpha.31` tag has no release: its linux-arm64 build failed the new
+tests, which found the first fix below.
+
 ### Fixed
 
 - **Linux on aarch64: a rename went around the trust-handoff guard.** aarch64
@@ -15,11 +20,6 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   writable root. Since the guard shipped (0.1.0-alpha.30) on linux-arm64. Found
   when the 0.1.0-alpha.31 release build ran the new `git init` tests on an arm64
   runner; that release was not published. CI now runs the Linux job on arm64 too.
-
-## [0.1.0-alpha.31] — 2026-12-02
-
-### Fixed
-
 - **`.git/commondir` is a trust-handoff name (Linux, macOS; critical).** git
   reads `$GIT_DIR/commondir` in every gitdir, not only in a linked worktree's,
   and when it is there takes the config and the hooks from the directory it
