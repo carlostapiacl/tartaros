@@ -109,6 +109,10 @@ pub(crate) unsafe fn enter_namespaces(
             return Err(std::io::Error::last_os_error());
         }
         if agent > 0 {
+            // The agent can read this process's /proc/1/cmdline (it is world
+            // readable and in the agent's own PID namespace): blank the launcher's
+            // command line, which names the policy, before anything else.
+            blank_own_cmdline();
             close_inherited_fds();
             set_pdeathsig_kill();
             // The init runs under the agent's seccomp filters too: it is the one
@@ -686,6 +690,56 @@ pub(crate) unsafe fn grant_fresh_proc(ruleset_fd: libc::c_int, access: u64) {
     let attr = PathBeneathAttr { allowed_access: access, parent_fd: fd };
     libc::syscall(libc::SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &attr as *const PathBeneathAttr, 0u32);
     libc::close(fd);
+}
+
+/// Overwrite this process's argument area with NUL bytes, so its
+/// `/proc/<pid>/cmdline` no longer shows the launcher's command line. Called
+/// after `fork` in a process that may have had other threads, so it allocates
+/// nothing: `/proc/self/stat` is read into a stack buffer and fields 48 and 49
+/// (`arg_start`, `arg_end`) are parsed by hand. The area is this process's own
+/// copy-on-write memory; the parent is untouched. Best effort: any failure
+/// leaves the command line as it was.
+unsafe fn blank_own_cmdline() {
+    let fd = libc::open(c"/proc/self/stat".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+    if fd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 1024];
+    let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+    libc::close(fd);
+    if n <= 0 {
+        return;
+    }
+    let stat = &buf[..n as usize];
+    // The comm field (2) is in parentheses and may hold spaces: count from the last ')'.
+    let Some(close) = stat.iter().rposition(|&b| b == b')') else { return };
+    let (mut field, mut start, mut end, mut cur, mut in_num) = (2usize, 0usize, 0usize, 0usize, false);
+    for &b in &stat[close + 1..] {
+        if b.is_ascii_digit() {
+            cur = cur.wrapping_mul(10).wrapping_add((b - b'0') as usize);
+            in_num = true;
+        } else if b == b' ' || b == b'\n' {
+            if in_num || b == b' ' {
+                if in_num {
+                    if field == 48 {
+                        start = cur;
+                    } else if field == 49 {
+                        end = cur;
+                        break;
+                    }
+                }
+                field += 1;
+                cur = 0;
+                in_num = false;
+            }
+        } else {
+            in_num = false; // a negative field: its digits are not ours to keep
+            cur = 0;
+        }
+    }
+    if start != 0 && end > start && end - start < (1 << 20) {
+        std::ptr::write_bytes(start as *mut u8, 0, end - start);
+    }
 }
 
 pub(crate) unsafe fn set_pdeathsig_kill() {

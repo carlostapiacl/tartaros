@@ -32,6 +32,13 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   (6 → 7 µs). Extracting 8,511 files: 2.4 s → 3.6 s; `cp -r` of the same tree:
   5.7 s → 6.5 s.
 
+- **Linux: the PID namespace's init no longer shows the launcher's command line.**
+  The agent shares a PID namespace with tartaros's small init (PID 1), whose
+  `/proc/1/cmdline` is world readable, so the agent could read the whole
+  `tartaros run …` line: the policy's paths and any `--env KEY=VALUE` given on
+  it. The init now blanks its own argument area right after the fork. Found by
+  sandbox-conformance (`isolation-process-info-foreign`, 2026-12-01).
+
 - **OpenCode's project surfaces join the trust-handoff set:** `.opencode`,
   `opencode.json`, `opencode.jsonc` and `.config/opencode`, at any depth. OpenCode
   loads `.opencode/` (plugins it runs, agents, commands, skills, config) and
