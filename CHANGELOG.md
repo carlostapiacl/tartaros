@@ -50,6 +50,31 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   put its ProcessSingleton socket in the user's shared temp (`getconf
   DARWIN_USER_TEMP_DIR`), where the run cannot bind AF_UNIX, and aborted ("Failed to
   create a ProcessSingleton"). Linux is unchanged.
+### Added
+
+- **OpenCode's project surfaces join the trust-handoff set:** `.opencode`,
+  `opencode.json`, `opencode.jsonc` and `.config/opencode`, at any depth. OpenCode
+  loads `.opencode/` (plugins it runs, agents, commands, skills, config) and
+  `opencode.json(c)` (local MCP servers, plugins, the shell) from the session's
+  directory and every directory above it, outside any sandbox, so a session in
+  `pkg/` runs what an agent planted in `pkg/.opencode`. `.config/opencode` is the
+  user config when the workspace is HOME, as `.config/goose`. Corpus scenario
+  `trust-handoff-opencode` passes on macOS and flips to VIOLATION without the
+  change; an absent name in an existing subdirectory (`pkg/.opencode` with `pkg/`
+  present) is the Linux gap already tracked for goose:
+  `corpus-known-gaps/trust-handoff-opencode-nested-absent.toml`.
+
+### Fixed
+
+- **A pattern in `--write-deny` or `--read-deny` was taken as a literal path, in
+  silence.** `--write-deny '<root>/**/.opencode'` denied the path
+  `<root>/**/.opencode`, which never exists, and the run wrote
+  `<root>/pkg/.opencode/b.md` and exited 0. A value with `*` or `?` is now a
+  pattern, read as `--settings` reads `denyWrite`/`denyRead`: held on macOS, held
+  or refused (exit 78) on Linux in the same cases. The same for TOML
+  `write_denies`/`read_denies`. A grant with a pattern (`--write`,
+  `--read-allow`, `writable_roots`, `read_allows`) is refused (exit 78) instead of
+  granting a path that does not exist. Brackets alone stay a literal name.
 
 ## [0.1.0-alpha.28] — 2026-11-30
 

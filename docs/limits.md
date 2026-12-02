@@ -31,7 +31,7 @@ than you asked for.
   only that (until 0.1.0-alpha.24 they were empty files, which git listed and
   committed). The agent does see them with `ls -a`, and reading one fails with
   "Is a directory". Two gaps remain on Linux: an absent handoff name in a **nested**
-  directory (`sub/.bashrc`, macOS covers it by pattern), and a repository the agent
+  directory (`sub/.bashrc`, `pkg/.opencode`; macOS covers it by pattern), and a repository the agent
   **creates during the run** (its hooks are new; no sandbox measured protects
   that). Without namespaces Linux falls back to the carve and opt-in
   `--materialize`; a repository's missing `.git/hooks` or `.git/config` is held
@@ -51,6 +51,15 @@ than you asked for.
   the working directory and a symlinked prefix is resolved, on both. A class of
   more than one character (`secret[12].txt`) is refused on both: no engine here
   matches it.
+- **Patterns in flags and TOML policies.** Since the release after
+  0.1.0-alpha.28, a `--write-deny`/`--read-deny` value or a `write_denies`/
+  `read_denies` entry with `*` or `?` is a pattern, read exactly as the
+  settings-file `denyWrite`/`denyRead` above (held, or refused with exit 78);
+  before, it was taken as a literal path that never exists and protected nothing,
+  with no warning. A grant with `*` or `?` (`--write`, `--read-allow`,
+  `writable_roots`, `read_allows`) is refused. Brackets alone are a literal name,
+  so a pattern cannot name a folder like `[WIP]`; a literal name with `*` or `?`
+  can no longer be given to these flags.
 - **A linked worktree made during the run (Linux).** Its `config.worktree` and
   `commondir` are held on macOS by pattern; on Linux only for worktrees that exist
   when the run starts, like a repository the agent creates during the run.

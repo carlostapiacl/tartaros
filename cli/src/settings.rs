@@ -172,17 +172,95 @@ fn git_handoff_pattern(pattern: &str) -> bool {
         || (pattern.starts_with("**/") && HANDOFF_CONFIG_NAMES.iter().chain(HANDOFF_GIT_NAMES).any(|n| *n == suffix))
 }
 
-pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
+/// A path value given to a flag or a policy file (`--write-deny`, `--read-deny`,
+/// `--write`, `--read-allow`, `write_denies`, …) is a glob pattern when it holds
+/// `*` or `?`. Brackets alone stay literal there, as they always have been
+/// (`[WIP] project`, `app/[id]`): a folder is often named that way, a
+/// star or a question mark almost never.
+pub(crate) fn is_path_pattern(x: &str) -> bool {
+    x.contains('*') || x.contains('?')
+}
+
+fn refuse_glob(origin: &str, x: &str) -> ! {
+    eprintln!("tartaros: {origin}: cannot enforce the glob pattern '{x}' on this backend — TartarOS has no general glob engine (Landlock matches by inode). Use a concrete path, the built-in trust-handoff set (.git/.claude/.codex/.opencode/.mcp.json/…), or the macOS backend for single-* globs. Refusing (apply-fully-or-refuse).");
+    exit(EXIT_POLICY_REFUSED);
+}
+
+/// A grant (`--write`, `--read-allow`, `allowWrite`, `allowRead`, …) names a
+/// concrete path: no pattern is expanded into grants. Refused rather than taken
+/// as a literal path that does not exist, which would grant nothing in silence.
+pub(crate) fn refuse_allow_pattern(origin: &str, x: &str) -> ! {
+    eprintln!("tartaros: {origin}: '{x}' is a glob pattern; a grant takes only a concrete path (a pattern would grant what it happens to match). Name the directory itself. Refusing (apply-fully-or-refuse).");
+    exit(EXIT_POLICY_REFUSED);
+}
+
+/// Apply one deny path or pattern, read or write, from any source: a settings
+/// file's `denyRead`/`denyWrite`, the `--read-deny`/`--write-deny` flags or a
+/// policy file's `read_denies`/`write_denies`. One function, so a pattern means
+/// the same thing, and is refused in the same cases (exit 78), wherever it is
+/// written. `origin` names the source in a refusal.
+pub(crate) fn apply_deny(p: &mut Policy, x: &str, write: bool, read: bool, origin: &str, verbose: bool) {
     #[cfg(target_os = "macos")]
     let _ = verbose; // only the Linux any-depth path reports
+    let (n, kind) = classify(x);
+    // A class of more than one character (`secret[12].txt`) is matched by no
+    // engine here; taken as literal text it would protect neither name.
+    if kind != PatKind::Literal && n.contains('[') {
+        refuse_glob(origin, x);
+    }
+    let n = if kind == PatKind::Literal { n } else { anchor_glob(&n) };
+    match kind {
+        PatKind::Literal => {
+            let path = PathBuf::from(expand_path(&n));
+            if write { p.fs_rules.push(FsRule { path: path.clone(), access: Access::Deny, even_if_absent: true }); }
+            if read { p.read_denies.push(path); }
+        }
+        PatKind::AnyDepth => {
+            // macOS: the pattern itself, as an anchored regex, read or write:
+            // exactly what it names, at any depth, present or not.
+            #[cfg(target_os = "macos")]
+            { p.glob_denies.push(tartaros_core::GlobDeny { pattern: n.clone(), read, write }); }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // No any-depth read rule without a pattern engine (POL-01):
+                // accepting it as a write deny would leave the path readable.
+                if read {
+                    eprintln!(
+                        "tartaros: {origin}: cannot guarantee an any-depth read-deny pattern '{x}' \
+                         (no any-depth read rule on this backend); use a concrete path. \
+                         Refusing to run (apply-fully-or-refuse)."
+                    );
+                    exit(EXIT_POLICY_REFUSED);
+                }
+                // Held on every existing match (any_depth_rules, once the
+                // writable roots are known); a new one where the trust-handoff
+                // set holds that name, so only such patterns are taken.
+                let based = !n.starts_with("**");
+                if based && (tartaros_core::any_depth_split(&n).is_some() || git_handoff_pattern(&n)) {
+                    p.any_depth_denies.push((glob_base(&n), n.clone()));
+                } else if !git_handoff_pattern(&n) {
+                    refuse_glob(origin, x);
+                }
+                if verbose {
+                    eprintln!("tartaros: {origin}: '{x}' is held on what exists at the start and, for a new one, where the trust-handoff set holds that name.");
+                }
+            }
+        }
+        PatKind::SingleGlob => {
+            // macOS compiles single-* globs to anchored regexes; Linux cannot.
+            #[cfg(target_os = "macos")]
+            { p.glob_denies.push(tartaros_core::GlobDeny { pattern: n.clone(), read, write }); }
+            #[cfg(not(target_os = "macos"))]
+            { let _ = (read, write); refuse_glob(origin, x); }
+        }
+    }
+}
+
+pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
     let text = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read {path}: {e}"); exit(2); });
     let s: SandboxSettings = serde_json::from_str(&text).unwrap_or_else(|e| { eprintln!("parse {path}: {e}"); exit(2); });
     let refuse = |what: &str| -> ! {
         eprintln!("tartaros: --settings: cannot guarantee {what} on this backend; refusing to run (apply-fully-or-refuse).");
-        exit(EXIT_POLICY_REFUSED);
-    };
-    let refuse_glob = |x: &str| -> ! {
-        eprintln!("tartaros: --settings: cannot enforce the glob pattern '{x}' on this backend — TartarOS has no general glob engine (Landlock matches by inode). Use a concrete path, the built-in trust-handoff set (.git/.claude/.codex/.mcp.json/…), or the macOS backend for single-* globs. Refusing (apply-fully-or-refuse).");
         exit(EXIT_POLICY_REFUSED);
     };
     // Filesystem. Each pattern is classified after unwrapping single-char classes
@@ -192,65 +270,13 @@ pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
     // the macOS regex backend, and are refused on Linux.
     // An ALLOW with any kind of glob is refused (we only re-allow concrete paths).
     for x in &s.filesystem.allow_write {
-        match classify(x) { (n, PatKind::Literal) => p.writable_roots.push(PathBuf::from(expand_path(&n))), _ => refuse_glob(x) }
+        match classify(x) { (n, PatKind::Literal) => p.writable_roots.push(PathBuf::from(expand_path(&n))), _ => refuse_glob("--settings", x) }
     }
     for x in &s.filesystem.allow_read {
-        match classify(x) { (n, PatKind::Literal) => p.read_allows.push(PathBuf::from(expand_path(&n))), _ => refuse_glob(x) }
+        match classify(x) { (n, PatKind::Literal) => p.read_allows.push(PathBuf::from(expand_path(&n))), _ => refuse_glob("--settings", x) }
     }
-    let map_deny = |x: &str, write: bool, read: bool, p: &mut Policy| {
-        let (n, kind) = classify(x);
-        // A class of more than one character (`secret[12].txt`) is matched by no
-        // engine here; taken as literal text it would protect neither name.
-        if kind != PatKind::Literal && n.contains('[') {
-            refuse_glob(x);
-        }
-        let n = if kind == PatKind::Literal { n } else { anchor_glob(&n) };
-        match kind {
-            PatKind::Literal => {
-                let path = PathBuf::from(expand_path(&n));
-                if write { p.fs_rules.push(FsRule { path: path.clone(), access: Access::Deny, even_if_absent: true }); }
-                if read { p.read_denies.push(path); }
-            }
-            PatKind::AnyDepth => {
-                // macOS: the pattern itself, as an anchored regex, read or write:
-                // exactly what it names, at any depth, present or not.
-                #[cfg(target_os = "macos")]
-                { p.glob_denies.push(tartaros_core::GlobDeny { pattern: n.clone(), read, write }); }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    // No any-depth read rule without a pattern engine (POL-01):
-                    // accepting it as a write deny would leave the path readable.
-                    if read {
-                        refuse(&format!(
-                            "an any-depth read-deny pattern '{x}' (no any-depth read rule \
-                             on this backend); use a concrete path under denyRead"
-                        ));
-                    }
-                    // Held on every existing match (any_depth_rules, once the
-                    // writable roots are known); a new one where the trust-handoff
-                    // set holds that name, so only such patterns are taken.
-                    let based = !n.starts_with("**");
-                    if based && (tartaros_core::any_depth_split(&n).is_some() || git_handoff_pattern(&n)) {
-                        p.any_depth_denies.push((glob_base(&n), n.clone()));
-                    } else if !git_handoff_pattern(&n) {
-                        refuse_glob(x);
-                    }
-                    if verbose {
-                        eprintln!("tartaros: --settings: '{x}' is held on what exists at the start and, for a new one, where the trust-handoff set holds that name.");
-                    }
-                }
-            }
-            PatKind::SingleGlob => {
-                // macOS compiles single-* globs to anchored regexes; Linux cannot.
-                #[cfg(target_os = "macos")]
-                { p.glob_denies.push(tartaros_core::GlobDeny { pattern: n.clone(), read, write }); }
-                #[cfg(not(target_os = "macos"))]
-                { let _ = (read, write); refuse_glob(x); }
-            }
-        }
-    };
-    for x in &s.filesystem.deny_read.clone() { map_deny(x, false, true, p); }
-    for x in &s.filesystem.deny_write.clone() { map_deny(x, true, false, p); }
+    for x in &s.filesystem.deny_read.clone() { apply_deny(p, x, false, true, "--settings", verbose); }
+    for x in &s.filesystem.deny_write.clone() { apply_deny(p, x, true, false, "--settings", verbose); }
     for x in &s.filesystem.handoff_exempt { p.handoff_exempt.push(PathBuf::from(expand_path(x))); }
     p.handoff_allow.extend(s.filesystem.handoff_allow.iter().cloned());
     for x in &s.filesystem.handoff_scratch { p.handoff_scratch.push(PathBuf::from(expand_path(x))); }

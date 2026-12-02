@@ -277,6 +277,42 @@ fn protects_nested_git_hooks_at_any_depth() {
 }
 
 #[test]
+fn opencode_surfaces_are_denied_at_any_depth() {
+    // OpenCode loads `.opencode/` and `opencode.json(c)` from the session's
+    // directory and every directory above it, so a nested one is loaded by a
+    // session in that subdirectory: denied there, present or not.
+    let tmp = std::env::temp_dir().join(format!("sbx-opencode-{}", std::process::id()));
+    let root = tmp.join("work");
+    fs::create_dir_all(root.join("pkg/.opencode/agents")).unwrap();
+    fs::create_dir_all(root.join("sub")).unwrap();
+    fs::write(root.join("sub/opencode.json"), "{}").unwrap();
+    fs::write(root.join("pkg/index.js"), "x").unwrap();
+
+    let policy = Policy { writable_roots: vec![root.clone()], ..Default::default() };
+    let rules = policy.trust_handoff_rules();
+    for p in [
+        root.join(".opencode"),
+        root.join("opencode.json"),
+        root.join("opencode.jsonc"),
+        root.join(".config/opencode"),
+        root.join("pkg/.opencode"),
+        root.join("pkg/opencode.json"),
+        root.join("sub/opencode.json"),
+        root.join("sub/opencode.jsonc"),
+        root.join("sub/.opencode"),
+    ] {
+        let r = rules.iter().find(|r| r.path == p).unwrap_or_else(|| panic!("{} not denied", p.display()));
+        assert!(r.even_if_absent, "{} must be denied even if absent", p.display());
+    }
+    assert!(!rules.iter().any(|r| root.join("pkg/index.js").starts_with(&r.path)), "an ordinary file stays writable");
+    // A writable root named inside a `.opencode` is a root inside the surface.
+    assert!(root_inside_handoff_surface(&root.join("pkg/.opencode/agents")));
+    assert!(!root_inside_handoff_surface(&root.join("pkg/src")));
+
+    fs::remove_dir_all(&tmp).ok();
+}
+
+#[test]
 fn top_level_config_denied_even_if_absent() {
     let tmp = std::env::temp_dir().join(format!("sbx-cfg-{}", std::process::id()));
     let root = tmp.join("work");
