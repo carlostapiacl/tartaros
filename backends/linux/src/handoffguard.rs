@@ -55,6 +55,10 @@ use std::sync::{mpsc, Arc};
 use tartaros_core::HandoffMatcher;
 
 const SYS_OPENAT2: i64 = 437;
+/// `renameat` on aarch64: in the generic table (38, LP64 only) and what glibc's
+/// `rename` and `renameat` call there, but not named by the libc crate.
+#[cfg(target_arch = "aarch64")]
+const SYS_RENAMEAT_AARCH64: i64 = 38;
 const RENAME_EXCHANGE: u64 = 2;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const MAX_SYMLINKS: usize = 40;
@@ -94,6 +98,8 @@ pub(crate) fn traps() -> Vec<Trap> {
         Observe(libc::SYS_execve),
         Observe(libc::SYS_execveat),
     ];
+    #[cfg(target_arch = "aarch64")]
+    v.push(Always(SYS_RENAMEAT_AARCH64));
     #[cfg(target_arch = "x86_64")]
     v.extend([
         IfWrite(libc::SYS_open, 1),
@@ -414,6 +420,8 @@ impl Guard {
             n if n == libc::SYS_renameat2 => self.rename(pid, fd(a[0]), a[1], fd(a[2]), a[3], a[4])?,
             #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_renameat => self.rename(pid, fd(a[0]), a[1], fd(a[2]), a[3], 0)?,
+            #[cfg(target_arch = "aarch64")]
+            n if n == SYS_RENAMEAT_AARCH64 => self.rename(pid, fd(a[0]), a[1], fd(a[2]), a[3], 0)?,
             #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_rename => self.rename(pid, cwd, a[0], cwd, a[1], 0)?,
             _ => return Err(libc::ENOSYS),
