@@ -19,7 +19,7 @@ tartaros run [options] -- <command> [args...]
 | `--read-deny DIR` | deny reads of this path (secrets; repeatable) |
 | `--read-allow DIR` | re-allow reads of a branch inside a read-deny (deepest rule wins; repeatable). `--read-deny /` with `--read-allow` for the system directories makes an allowlist: the run reads only those and its writable roots |
 | `--materialize` | pre-create absent top-level trust-handoff placeholders so the Linux carve protects them |
-| `--private-tmp` | a run-private, writable `TMPDIR` (macOS and Linux; `/tmp` itself stays read-only). On macOS AF_UNIX is also scoped to it, so a headless browser's control socket lands there and not in the shared temp; on Linux AF_UNIX stays all-or-nothing (`--allow-unix`) |
+| `--private-tmp` | a run-private, writable `TMPDIR` (macOS and Linux; `/tmp` itself stays read-only). On macOS AF_UNIX is also scoped to it, so a headless browser's control socket lands there and not in the shared temp, and `MAC_CHROMIUM_TMPDIR` points there too (Chromium reads it instead of `TMPDIR`); on Linux AF_UNIX stays all-or-nothing (`--allow-unix`) |
 
 **Network**
 
