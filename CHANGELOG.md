@@ -19,7 +19,10 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   thread that carries the run's Landlock ruleset, handing an opened file back
   with `SECCOMP_IOCTL_NOTIF_ADDFD`; a call that makes a name is never let
   through with `CONTINUE` (only `umask`, `chdir` and `execve`, which the guard
-  just notes). Needs Linux 5.9; `explain` reports it. `openat2` answers ENOSYS
+  just notes). Needs Linux 5.9, and a thread that may `unshare(CLONE_FS)`:
+  Docker's default seccomp profile refuses it, and there the run goes without
+  the guard and says so at start (before this check, every name the agent made
+  in such a container was refused). `explain` reports it. `openat2` answers ENOSYS
   (callers fall back to `openat`). As on macOS, `git init` inside a writable root
   fails at `.git/config`. On by default; `--allow-nested-handoff` (or
   `protect_nested_handoff = false` in a policy file) turns it off, said at start
@@ -52,6 +55,16 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   `corpus-known-gaps/trust-handoff-opencode-nested-absent.toml`.
 
 ### Changed
+
+- **`--strict` refuses domain egress it cannot scope (NET-01, Linux).** Without
+  root there is no scoped egress namespace, and the loopback broker leaves a port
+  grant that Landlock cannot pin to loopback: an agent that learns the port can
+  reach an external host on it. That fallback used to run with a warning under
+  every mode; under `--strict`, and the profiles that set it (`hostile-code`,
+  `multi-tenant`), the run now refuses with exit 1, as strict does for any
+  guarantee the host cannot give. Without `--strict` nothing changes. `explain`
+  states the egress scope: closed by the namespace, refused by strict, or the
+  port grant with the gap open.
 
 - **`--private-tmp` on macOS also sets `MAC_CHROMIUM_TMPDIR`** to the run's private
   tmp. Chromium on macOS ignores `TMPDIR` and reads that variable; without it Chrome

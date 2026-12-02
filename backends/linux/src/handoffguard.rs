@@ -99,9 +99,31 @@ fn observed(nr: i64) -> bool {
     traps().iter().any(|t| matches!(t, Trap::Observe(n) if *n == nr))
 }
 
-/// Whether the kernel has what the guard needs: user notification with
-/// `SECCOMP_IOCTL_NOTIF_ADDFD` (Linux 5.9).
+/// Whether this host can run the guard (see `host_blocker`).
 pub(crate) fn supported() -> bool {
+    host_blocker().is_none()
+}
+
+/// Why this host cannot run the guard, if it cannot: a kernel without
+/// `SECCOMP_IOCTL_NOTIF_ADDFD` (Linux < 5.9), or a thread that may not take its
+/// own fs context (`unshare(CLONE_FS)`), which the executors need for the agent's
+/// umask. Docker's default seccomp profile refuses that `unshare`; without this
+/// check every name the agent made was refused. Probed once.
+pub(crate) fn host_blocker() -> Option<&'static str> {
+    static BLOCKER: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *BLOCKER.get_or_init(|| {
+        if !kernel_has_addfd() {
+            return Some("the guard needs Linux >= 5.9");
+        }
+        let fs_ok = std::thread::spawn(|| unsafe { libc::unshare(libc::CLONE_FS) == 0 }).join().unwrap_or(false);
+        if !fs_ok {
+            return Some("this host refuses unshare(CLONE_FS) to a thread, e.g. Docker's default seccomp profile");
+        }
+        None
+    })
+}
+
+fn kernel_has_addfd() -> bool {
     let mut u: libc::utsname = unsafe { std::mem::zeroed() };
     if unsafe { libc::uname(&mut u) } != 0 {
         return false;

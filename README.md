@@ -305,9 +305,10 @@ the roadmap item that closes it:
   everywhere at any depth, and macOS also covers files that don't exist yet.
   Linux covers them with the trust-handoff guard (kernel 5.9 or later, on by
   default), at about 60 µs per file, directory or rename the agent makes;
-  `--allow-nested-handoff` turns it off for a heavy build. On an older kernel, or
-  with it off, a nested name created during the run is not held, and `explain`
-  says so.
+  `--allow-nested-handoff` turns it off for a heavy build. On an older kernel, in a
+  container whose seccomp profile refuses `unshare(CLONE_FS)` (Docker's default),
+  or with it off, a nested name created during the run is not held: the run says so
+  at start, and `explain` too.
 - **The effect log is observed, not enforced.** Enforcement is the kernel policy,
   while the log samples the process tree, so a very short-lived event can be
   missed. The broker's egress decisions are not sampled: each one is logged.

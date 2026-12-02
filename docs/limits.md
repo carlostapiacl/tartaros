@@ -212,7 +212,9 @@ than you asked for.
   **macOS** the Seatbelt profile filters egress by remote address, so the gap never
   applied. On **non-root Linux**, where that namespace can't be created,
   `--allow-domain` falls back to the port grant with a loud warning. That is
-  scoped egress for a trusted agent, not containment of hostile code. The broker is
+  scoped egress for a trusted agent, not containment of hostile code, so under
+  `--strict` (and the profiles that set it, such as `hostile-code`) the run refuses
+  instead, with exit 1. `explain` says which of the three applies. The broker is
   a host:port capability: a TCP tunnel with TLS end to end, so it does not inspect
   SNI or certificates.
 
@@ -244,9 +246,12 @@ than you asked for.
   read back what it writes there), so a secret created later inside the
   workspace is not covered.
 
-- **Absent *nested* handoff paths on a kernel older than 5.9, or with
-  `--allow-nested-handoff`.** The trust-handoff guard needs
-  `SECCOMP_IOCTL_NOTIF_ADDFD`. On an older kernel, or with the guard turned off, a
+- **Absent *nested* handoff paths on a kernel older than 5.9, in a container that
+  refuses `unshare(CLONE_FS)`, or with `--allow-nested-handoff`.** The trust-handoff
+  guard needs `SECCOMP_IOCTL_NOTIF_ADDFD`, and its executor threads take their own
+  fs context for the agent's umask, which Docker's default seccomp profile refuses
+  (run the container with a profile that allows `unshare`, or
+  `--security-opt seccomp=unconfined`). On such a host, or with the guard turned off, a
   handoff path **nested below the root that does not exist yet** (a new
   `sub/.gitmodules`, or `.claude/skills/` when only `.claude/` exists) can still
   be created: there is nothing to bind read-only or carve. Existing nested

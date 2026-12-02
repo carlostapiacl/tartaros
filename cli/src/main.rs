@@ -803,6 +803,11 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     // --settings: apply a sandbox-runtime settings file through the generic
     // policy, strictly (guaranteed-or-refuse). It is just an adapter over the same
     // flags; the capabilities live in the sandbox, not in this shortcut.
+    // Whether strict was asked for (a config file's `strict`, `--strict` or a strict
+    // profile), as opposed to set by --settings alone: only an asked-for strict
+    // refuses domain egress it cannot scope (NET-01), so an srt settings file keeps
+    // working on non-root Linux, with the warning, as before.
+    let strict_asked = p.strict || opts.iter().any(|a| a == "--strict");
     if let Some(i) = opts.iter().position(|a| a == "--settings") {
         let path = opts.get(i + 1).unwrap_or_else(|| { eprintln!("--settings needs a path"); exit(2); });
         apply_settings_file(&mut p, path, verbose);
@@ -819,6 +824,10 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     // Apply the profile baseline BEFORE flags, so explicit flags can still extend
     // it. Profiles only tighten; they never grant.
     let mut profile_secrets: Vec<PathBuf> = Vec::new();
+    brokers::EGRESS_STRICT.store(
+        strict_asked || matches!(profile, Some(Profile::HostileCode | Profile::MultiTenant)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if let Some(pr) = profile {
         pr.apply(&mut p);
         // Every profile makes the usual credential locations unreadable.

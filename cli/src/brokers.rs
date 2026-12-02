@@ -229,6 +229,10 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
                 return Some(ns);
             }
             Err(reason) => {
+                if egress_strict() {
+                    eprintln!("tartaros: strict mode: could not build the scoped egress namespace ({reason}); {NET01_STRICT}");
+                    exit(1);
+                }
                 eprintln!("tartaros: warning: could not build the scoped egress namespace ({reason}); falling back to the loopback broker. {}", NET01_FALLBACK);
             }
         }
@@ -263,6 +267,13 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
     // Fallback (macOS, non-root Linux, or netns setup failed): loopback broker.
     #[cfg(not(target_os = "windows"))]
     {
+    // Under --strict (and the profiles that set it) a guarantee the host cannot give
+    // aborts the run: on Linux the loopback broker leaves the NET-01 gap open.
+    #[cfg(target_os = "linux")]
+    if egress_strict() {
+        eprintln!("tartaros: strict mode: --allow-domain needs the scoped egress network namespace, which needs root on this host; {NET01_STRICT}");
+        exit(1);
+    }
     let broker = make_broker();
     let (listener, port) = broker.bind(0).unwrap_or_else(|e| {
         eprintln!("tartaros: cannot start egress broker: {e}");
@@ -364,5 +375,16 @@ fn random_token() -> std::io::Result<String> {
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "no /dev/urandom here"))
 }
 
+/// Strict was asked for (`--strict`, a strict profile or a config file's `strict`),
+/// not only set by `--settings`: then domain egress the host cannot scope refuses.
+pub(crate) static EGRESS_STRICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+pub(crate) fn egress_strict() -> bool {
+    EGRESS_STRICT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(target_os = "linux")]
+const NET01_STRICT: &str = "without it egress scoping would rely on a port grant that Landlock cannot pin to loopback (NET-01), so the run refuses. Run as root, or drop --strict to accept the loopback broker with that gap.";
 #[cfg(target_os = "linux")]
 const NET01_FALLBACK: &str = "egress scoping now relies on a port grant that Landlock cannot pin to loopback (NET-01) — a malicious agent that learns the port could reach an external host on it, bypassing the broker. Safe for a trusted-but-fallible agent; for hostile code run as root so the scoped network namespace can be used.";

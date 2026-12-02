@@ -202,6 +202,14 @@ pub(crate) fn explain(p: &Policy) {
         let authorities: Vec<_> = crate::egress::permissions(&p.allow_domains)
             .map(|(host, port)| crate::egress::authority(&host, port)).collect();
         println!("egress destinations (via broker with SSRF defense): {}", authorities.join(", "));
+        #[cfg(target_os = "linux")]
+        println!("{}", if crate::egress_ns::available() {
+            "egress scope: a network namespace whose only route is the broker (NET-01 closed)"
+        } else if crate::brokers::egress_strict() {
+            "egress scope: needs the scoped network namespace (root); strict mode: run aborts"
+        } else {
+            "egress scope: a port grant Landlock cannot pin to loopback (NET-01 open: an agent that learns the port can reach an external host on it); run as root or with --strict to refuse"
+        });
         if let Some(m) = MASKED.get() {
             for (name, hosts) in &m.creds {
                 println!(

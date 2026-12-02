@@ -1349,6 +1349,11 @@ fn confined_command(
     // under a writable root is checked against the handoff patterns, which
     // Landlock cannot express for a name that did not exist at launch. Its
     // executors carry a descriptor on this run's ruleset.
+    if policy.trust_handoff_on() && policy.protect_nested_handoff && !policy.writable_roots.is_empty() {
+        if let Some(why) = handoffguard::host_blocker() {
+            eprintln!("tartaros: trust-handoff names made below the top level of a root are not checked in this run: {why}");
+        }
+    }
     let guard = if handoff_guard_on(policy) {
         let ruleset = created
             .as_ref()
@@ -1860,7 +1865,10 @@ pub fn enforcement_report(policy: &Policy) -> Vec<String> {
     } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() && !policy.protect_nested_handoff {
         "trust-handoff names made during the run: NOT CHECKED below the top level (--allow-nested-handoff)".into()
     } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() {
-        "trust-handoff names made during the run: NOT CHECKED below the top level (the guard needs Linux >= 5.9)".into()
+        format!(
+            "trust-handoff names made during the run: NOT CHECKED below the top level ({})",
+            handoffguard::host_blocker().unwrap_or("the guard is unavailable")
+        )
     } else {
         "trust-handoff names made during the run: not checked".into()
     });
