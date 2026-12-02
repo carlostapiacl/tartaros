@@ -27,6 +27,11 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   which lists only the top-level names; their contents stay denied, metadata
   included. Linux already ran it. This is the allowlist asked for in
   anthropics/sandbox-runtime#2 and #148.
+### Documentation
+
+- `--private-tmp` is listed with the filesystem options and documented for Linux too:
+  the run gets a private, writable `TMPDIR` there as well (measured on Linux 7.1), while
+  `/tmp` stays read-only; only macOS also scopes AF_UNIX to it.
 
 ## [0.1.0-alpha.28] — 2026-11-30
 
