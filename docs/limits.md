@@ -207,17 +207,22 @@ than you asked for.
   there the only address is the run's own loopback. Anywhere else it is refused
   with exit 78, and on macOS always.
 
-- **Domain egress on non-root Linux.** Landlock's network filter is port-based,
-  not address-based, so a port grant alone cannot stop an agent from reaching an
-  external host on the broker's port. On **Linux as root** this is closed: the
-  agent runs in a network namespace whose only route is a veth to the broker, with
-  no default route, and it fails closed if the namespace can't be verified. On
-  **macOS** the Seatbelt profile filters egress by remote address, so the gap never
-  applied. On **non-root Linux**, where that namespace can't be created,
-  `--allow-domain` falls back to the port grant with a loud warning. That is
-  scoped egress for a trusted agent, not containment of hostile code, so under
-  `--strict` (and the profiles that set it, such as `hostile-code`) the run refuses
-  instead, with exit 1. `explain` says which of the three applies. The broker is
+- **Domain egress where Linux allows no namespace.** Landlock's network filter
+  is port-based, not address-based, so a port grant alone cannot stop an agent
+  from reaching an external host on the broker's port. On Linux this is closed
+  wherever the run can have its own network namespace, root or not: the agent
+  runs with only loopback, and the broker serves a listener the agent's process
+  bound there before the lockdown, so its one way out is the broker. The
+  `--port` services are relayed the same way to the host's loopback; a `--listen`
+  port, on the other hand, is reachable only from inside the run. On **macOS**
+  the Seatbelt profile filters egress by remote address, so the gap never
+  applied. Where the host forbids user namespaces and the run is not root
+  (hardened Ubuntu without `tartaros setup apparmor`, a container under Docker's
+  default seccomp profile), `--allow-domain` falls back to the port grant with a
+  loud warning. That is scoped egress for a trusted agent, not containment of
+  hostile code, so under `--strict` (and the profiles that set it, such as
+  `hostile-code`) the run refuses instead, with exit 1. `explain` says which
+  applies. The broker is
   a host:port capability: a TCP tunnel with TLS end to end, so it does not inspect
   SNI or certificates.
 

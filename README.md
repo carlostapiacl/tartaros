@@ -46,8 +46,9 @@ the domains you list ([evidence](evidence/2026-10-14/macos/claude-code-allow-dom
   SSRF defense. Use `HOST:PORT` to grant a specific port. A bare host grants 443.
 - UDP, ICMP and raw sockets are closed too, so DNS tunnels and QUIC don't slip
   out.
-- On Linux as root the agent gets its own network namespace whose only route is
-  the broker.
+- On Linux the agent gets its own network namespace whose only way out is the
+  broker, root or not (through a user namespace), as bubblewrap gives
+  sandbox-runtime.
 - Local ports open one at a time, not all of localhost: `--port 8080` to connect,
   `--listen 8080` to serve on it.
 

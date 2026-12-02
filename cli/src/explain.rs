@@ -203,12 +203,14 @@ pub(crate) fn explain(p: &Policy) {
             .map(|(host, port)| crate::egress::authority(&host, port)).collect();
         println!("egress destinations (via broker with SSRF defense): {}", authorities.join(", "));
         #[cfg(target_os = "linux")]
-        println!("{}", if crate::egress_ns::available() {
+        println!("{}", if tartaros_linux::private_netns_available() {
+            "egress scope: the agent's own network namespace, with the broker on its loopback as the only way out (NET-01 closed)"
+        } else if crate::egress_ns::available() {
             "egress scope: a network namespace whose only route is the broker (NET-01 closed)"
         } else if crate::brokers::egress_strict() {
-            "egress scope: needs the scoped network namespace (root); strict mode: run aborts"
+            "egress scope: needs a network namespace of its own, which this host does not allow (no root with CAP_SYS_ADMIN, no user namespaces); strict mode: run aborts"
         } else {
-            "egress scope: a port grant Landlock cannot pin to loopback (NET-01 open: an agent that learns the port can reach an external host on it); run as root or with --strict to refuse"
+            "egress scope: a port grant Landlock cannot pin to loopback (NET-01 open: an agent that learns the port can reach an external host on it); allow user namespaces, or use --strict to refuse"
         });
         if let Some(m) = MASKED.get() {
             for (name, hosts) in &m.creds {
