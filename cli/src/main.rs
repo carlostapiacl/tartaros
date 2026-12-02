@@ -27,6 +27,7 @@
 //!   --strict               a requested guarantee that cannot be installed aborts the run
 //!   --materialize          pre-create absent trust-handoff placeholders (Linux)
 //!   --allow-home-handoff   allow writing shell rc / .gitconfig / .ripgreprc (denied by default)
+//!   --allow-nested-handoff Linux: do not check handoff names made below the top level during the run
 //!   --handoff-exempt DIR   no trust-handoff protection inside DIR, a dependency tree (repeatable)
 //!   --allow-handoff NAME   do not protect this one trust-handoff name, e.g. .goose (repeatable)
 //!   --handoff-scratch DIR  DIR is a writable root thrown away after the run: no trust-handoff protection in it
@@ -207,6 +208,11 @@ HARDENING (Linux; the hostile/multi-tenant profiles set these):
   --materialize          pre-create absent trust-handoff placeholders
   --allow-home-handoff   let the agent write shell rc / .gitconfig / .ripgreprc in its
                          roots (denied by default; for dotfiles repos)
+  --allow-nested-handoff Linux: do not check the trust-handoff names the agent makes
+                         during the run below the top level of a root (checked by
+                         default, ~60 us per file, dir or rename made). For builds
+                         that make many thousands of files. Said at start and in
+                         explain
   --allow-request SPEC   'METHODS host[/path]' (METHODS: GET,POST… or *): the requests the
                          agent may send to an allowed domain. Its TLS is terminated with
                          the run's CA and any other request is refused (403). Repeatable
@@ -318,6 +324,9 @@ fn cmd_run(rest: &[String]) -> ! {
     }
     for e in &p.handoff_scratch {
         eprintln!("tartaros: trust-handoff not protected inside {} (--handoff-scratch, discarded after the run)", e.display());
+    }
+    if cfg!(target_os = "linux") && !p.protect_nested_handoff && !p.writable_roots.is_empty() {
+        eprintln!("tartaros: trust-handoff names made below the top level of a root are not checked in this run (--allow-nested-handoff)");
     }
     // Print the profile's honest caveat before running — a tier must never
     // silently overclaim (esp. multi-tenant on a shared kernel).
@@ -719,7 +728,7 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     // Shell rc files, .gitconfig and .ripgreprc in a writable root are protected
     // by default, as sandbox-runtime does: a trusted shell or git later runs what
     // the agent planted there. --allow-home-handoff is the dotfiles-repo opt-out.
-    let mut p = Policy { network: Some(Network::Denied), protect_home_handoff: true, ..Default::default() };
+    let mut p = Policy { network: Some(Network::Denied), protect_home_handoff: true, protect_nested_handoff: true, ..Default::default() };
     // AF_UNIX is denied by default on Linux, as Seatbelt denies it on macOS:
     // Landlock cannot scope a unix socket by path, and a reachable daemon socket
     // is a way out (the session bus starts an unconfined `systemd-run --user`,
@@ -771,6 +780,9 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
         }
         if let Some(on) = pf.protect_home_handoff {
             p.protect_home_handoff = on;
+        }
+        if let Some(on) = pf.protect_nested_handoff {
+            p.protect_nested_handoff = on;
         }
         p.isolate_process_info = pf.isolate_process_info;
         if let Some(b) = pf.broker {
@@ -853,6 +865,7 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
             "--materialize" => p.materialize_absent_handoff = true,
             "--protect-home-handoff" => p.protect_home_handoff = true, // the default since 0.1.0-alpha.7
             "--allow-home-handoff" => p.protect_home_handoff = false,
+            "--allow-nested-handoff" => p.protect_nested_handoff = false,
             "--private-tmp" => p.private_tmp = true,
             "--browser" => p.browser = true,
             "--mach-lookup-only" => p.mach_lookup_only = true,

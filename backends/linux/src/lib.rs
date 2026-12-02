@@ -1589,13 +1589,13 @@ fn confined_command(
 }
 
 /// Whether this run gets the trust-handoff guard: the handoff set applies,
-/// there is a writable root, and the kernel has `SECCOMP_IOCTL_NOTIF_ADDFD`.
-/// `TARTAROS_HANDOFF_GUARD=off` turns it off (measurement only, in this branch).
+/// the policy asks for it (`protect_nested_handoff`), there is a writable root,
+/// and the kernel has `SECCOMP_IOCTL_NOTIF_ADDFD`.
 #[cfg(target_os = "linux")]
 fn handoff_guard_on(policy: &Policy) -> bool {
     policy.trust_handoff_on()
+        && policy.protect_nested_handoff
         && !policy.writable_roots.is_empty()
-        && std::env::var_os("TARTAROS_HANDOFF_GUARD").is_none_or(|v| v != "off")
         && handoffguard::supported()
 }
 
@@ -1857,6 +1857,8 @@ pub fn enforcement_report(policy: &Policy) -> Vec<String> {
     });
     out.push(if handoff_guard_on(policy) {
         "trust-handoff names made during the run: CHECKED at any depth (seccomp-notify guard; the macOS patterns)".into()
+    } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() && !policy.protect_nested_handoff {
+        "trust-handoff names made during the run: NOT CHECKED below the top level (--allow-nested-handoff)".into()
     } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() {
         "trust-handoff names made during the run: NOT CHECKED below the top level (the guard needs Linux >= 5.9)".into()
     } else {

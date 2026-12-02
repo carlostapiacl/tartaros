@@ -303,9 +303,11 @@ the roadmap item that closes it:
   (disk quota is on the roadmap).
 - **Handoff files the agent creates.** Existing handoff files are protected
   everywhere at any depth, and macOS also covers files that don't exist yet.
-  On Linux, under the bind-mount strategy, absent top-level ones are held by a
-  placeholder; a nested name, or a repository, created during the run is not, and
-  `explain` says so ([roadmap](ROADMAP.md)).
+  Linux covers them with the trust-handoff guard (kernel 5.9 or later, on by
+  default), at about 60 µs per file, directory or rename the agent makes;
+  `--allow-nested-handoff` turns it off for a heavy build. On an older kernel, or
+  with it off, a nested name created during the run is not held, and `explain`
+  says so.
 - **The effect log is observed, not enforced.** Enforcement is the kernel policy,
   while the log samples the process tree, so a very short-lived event can be
   missed. The broker's egress decisions are not sampled: each one is logged.

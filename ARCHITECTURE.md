@@ -36,7 +36,7 @@ flowchart TB
 |---|---|
 | [`core/`](core/) | The backend-independent `Policy`, the trust-handoff set (discovered at any depth, fail-safe beyond the walk bound), the env-scrub policy, the effect-event model. New code: this is where the differentiator lives. |
 | [`backends/macos`](backends/macos/) | Compiles the policy to a Seatbelt profile. Handoff paths are denied by regex, so files that don't exist yet are covered too. Base profile vendored from Codex (Apache-2.0). |
-| [`backends/linux`](backends/linux/) | Landlock allow-lists carved around every deny, seccomp (UDP/raw egress, `mknod`, optional strict set), cgroup v2 caps and `cgroup.kill` teardown, and PID/mount/net namespaces. Handoff paths are pinned read-only with bind mounts where a mount namespace is available. |
+| [`backends/linux`](backends/linux/) | Landlock allow-lists carved around every deny, seccomp (UDP/raw egress, `mknod`, optional strict set), cgroup v2 caps and `cgroup.kill` teardown, and PID/mount/net namespaces. Handoff paths are pinned read-only with bind mounts where a mount namespace is available, and a seccomp user-notification guard refuses a handoff name made during the run at any depth (`handoffguard.rs`). |
 | [`backends/microvm`](backends/microvm/) | Compiles the same policy to an OCI runtime bundle; phase 1 is validated against gVisor (`runsc`). See [`docs/microvm-backend.md`](docs/microvm-backend.md). |
 | [`broker/`](broker/) | The one door out: a forward/CONNECT proxy limited to allowed domains, with mandatory client auth, TTL, quota, bounded workers, and per-host credential injection. |
 | [`collect/`](collect/) | Collectors that attach to the agent's process tree by pid and emit effect events. |

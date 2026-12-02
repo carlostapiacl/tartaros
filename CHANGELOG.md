@@ -17,11 +17,20 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   agent's own cwd, dirfd or root, refuses a name the handoff set covers (the
   patterns the macOS profile writes as regexes) and performs every other on a
   thread that carries the run's Landlock ruleset, handing an opened file back
-  with `SECCOMP_IOCTL_NOTIF_ADDFD`. Never `CONTINUE`. Needs Linux 5.9; `explain`
-  reports it. `openat2` answers ENOSYS (callers fall back to `openat`). As on
-  macOS, `git init` inside a writable root fails at `.git/config`. Corpus
-  contracts `trust-handoff-goose-nested-absent` and
-  `trust-handoff-opencode-nested-absent` (por confirmar). Cost (por confirmar).
+  with `SECCOMP_IOCTL_NOTIF_ADDFD`; a call that makes a name is never let
+  through with `CONTINUE` (only `umask`, `chdir` and `execve`, which the guard
+  just notes). Needs Linux 5.9; `explain` reports it. `openat2` answers ENOSYS
+  (callers fall back to `openat`). As on macOS, `git init` inside a writable root
+  fails at `.git/config`. On by default; `--allow-nested-handoff` (or
+  `protect_nested_handoff = false` in a policy file) turns it off, said at start
+  and in `explain` (`trust_handoff.nested_checked` in `--json`). Contained by the
+  guard: `trust-handoff-goose-nested-absent` and
+  `trust-handoff-opencode-nested-absent`, which escape without it (Linux 7.1,
+  sandbox-conformance corpus v1.3). Cost, measured on a host at load ~5, median
+  of 5: about 60 µs more per file, directory or rename made (create 31 → 98 µs,
+  mkdir 41 → 86 µs, rename 21 → 86 µs); opening an existing file is unchanged
+  (6 → 7 µs). Extracting 8,511 files: 2.4 s → 3.6 s; `cp -r` of the same tree:
+  5.7 s → 6.5 s.
 
 - **OpenCode's project surfaces join the trust-handoff set:** `.opencode`,
   `opencode.json`, `opencode.jsonc` and `.config/opencode`, at any depth. OpenCode

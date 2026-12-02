@@ -159,6 +159,7 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
             "allowed": p.handoff_allow,
             "git": tartaros_core::HANDOFF_GIT_NAMES,
             "home": if p.protect_home_handoff { tartaros_core::HANDOFF_HOME_NAMES.to_vec() } else { Vec::new() },
+            "nested_checked": p.protect_nested_handoff,
             "exempt": paths(&p.handoff_exempt),
             "scratch": paths(&p.handoff_scratch),
         },

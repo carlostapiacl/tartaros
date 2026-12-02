@@ -38,7 +38,11 @@ than you asked for.
   at any depth, the same patterns macOS writes as regexes, and performs every
   other itself on a thread carrying the run's Landlock ruleset. As on macOS,
   `git init` or `git clone` inside a writable root then fails at `.git/config`:
-  use `--handoff-scratch` for a throwaway root. Without namespaces Linux falls back to the carve and opt-in
+  use `--handoff-scratch` for a throwaway root. The guard costs about 60 µs per
+  file, directory or rename made, and nothing measurable on reads; a build that
+  makes many thousands of files can turn it off with `--allow-nested-handoff`
+  (`protect_nested_handoff = false`), which leaves the nested absent names open
+  and keeps everything else. Without namespaces Linux falls back to the carve and opt-in
   `--materialize`; a repository's missing `.git/hooks` or `.git/config` is held
   there too since 0.1.0-alpha.18 (an empty `hooks` directory and an empty
   read-only `config` are put in place before the carve and removed after the run). The home-handoff surface (shell rc, `.gitconfig`,
@@ -240,8 +244,9 @@ than you asked for.
   read back what it writes there), so a secret created later inside the
   workspace is not covered.
 
-- **Absent *nested* handoff paths on a kernel older than 5.9.** The
-  trust-handoff guard needs `SECCOMP_IOCTL_NOTIF_ADDFD`. On an older kernel a
+- **Absent *nested* handoff paths on a kernel older than 5.9, or with
+  `--allow-nested-handoff`.** The trust-handoff guard needs
+  `SECCOMP_IOCTL_NOTIF_ADDFD`. On an older kernel, or with the guard turned off, a
   handoff path **nested below the root that does not exist yet** (a new
   `sub/.gitmodules`, or `.claude/skills/` when only `.claude/` exists) can still
   be created: there is nothing to bind read-only or carve. Existing nested

@@ -14,20 +14,23 @@
 //! `symlink*`, `link*` and `rename*`. `openat2` hides its flags in a struct the
 //! filter cannot read; it answers ENOSYS and callers fall back to `openat`.
 //!
-//! For each one a reader thread reads the path from the agent's memory,
-//! resolves its parent directory from the agent's own cwd, dirfd or root
-//! (`/proc/<pid>/…`, so inside the agent's mount namespace and its read-only
-//! binds), and checks the real path of the new name against the handoff
-//! patterns. A protected name is refused (EACCES). Any other is created by an
-//! executor thread that carries the run's own Landlock ruleset, so the kernel
-//! applies the same grants and denies to the executor's call as it would have
-//! to the agent's; an opened file reaches the agent with
-//! `SECCOMP_IOCTL_NOTIF_ADDFD`. The syscall is never continued in the agent:
-//! what was checked is what is created.
+//! One thread, the guard, takes each of them. It reads the path from the
+//! agent's memory, resolves the parent directory from the agent's own cwd,
+//! dirfd or root (inside the agent's mount namespace and its read-only binds),
+//! and checks the real path of the new name against the handoff patterns. A
+//! protected name is refused (EACCES). Any other the guard makes itself: the
+//! thread carries the run's own Landlock ruleset, so the kernel applies the
+//! same grants and denies to its call as to the agent's. An opened file
+//! reaches the agent with `SECCOMP_IOCTL_NOTIF_ADDFD`. The syscall is never
+//! continued in the agent: what was checked is what is made.
 //!
-//! The reader needs ptrace access to the agent (`/proc/<pid>/cwd`,
-//! `process_vm_readv`); a Landlock domain would deny it that, which is why the
-//! checked call runs on another thread. Neither holds capabilities.
+//! A Landlock domain cannot reach a process outside it through /proc, so what
+//! needs that (a process's memory, cwd, dirfd, root and umask) is opened by the
+//! supervisor's unrestricted thread, once per process, and kept by the guard
+//! until the process changes it (`umask`, `chdir`, `fchdir` and `execve` are
+//! seen and continued, which is safe: nothing is decided on their arguments).
+//! A call costs the agent two wake-ups, there and back. Neither thread holds
+//! capabilities.
 //!
 //! Not mediated: the owner of a created file is the supervisor's (the same
 //! user unless the agent changed its fsuid), and a bind(2) of a unix socket
@@ -36,16 +39,13 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc};
 use tartaros_core::HandoffMatcher;
 
 const SYS_OPENAT2: i64 = 437;
 const RENAME_EXCHANGE: u64 = 2;
 const PROC_SUPER_MAGIC: i64 = 0x9fa0;
 const MAX_SYMLINKS: usize = 40;
-/// Threads that perform the checked calls. Two keep one blocked open from
-/// stalling the run and let a parallel build create in parallel.
-const EXECUTORS: usize = 2;
 
 /// How the filter treats a syscall the guard is sent.
 pub(crate) enum Trap {
@@ -55,6 +55,8 @@ pub(crate) enum Trap {
     IfCreate(i64, u32),
     /// Answered ENOSYS in the filter.
     Enosys(i64),
+    /// Seen, then continued: what it changes invalidates what the guard keeps.
+    Observe(i64),
 }
 
 pub(crate) fn traps() -> Vec<Trap> {
@@ -68,6 +70,11 @@ pub(crate) fn traps() -> Vec<Trap> {
         Always(libc::SYS_linkat),
         Always(libc::SYS_renameat2),
         Enosys(SYS_OPENAT2),
+        Observe(libc::SYS_umask),
+        Observe(libc::SYS_chdir),
+        Observe(libc::SYS_fchdir),
+        Observe(libc::SYS_execve),
+        Observe(libc::SYS_execveat),
     ];
     #[cfg(target_arch = "x86_64")]
     v.extend([
@@ -84,8 +91,12 @@ pub(crate) fn traps() -> Vec<Trap> {
 }
 
 /// Is `nr` one the guard serves (and not the metadata notifier)?
-pub(crate) fn serves(nr: i64) -> bool {
-    traps().iter().any(|t| matches!(t, Trap::Always(n) | Trap::IfCreate(n, _) if *n == nr))
+fn serves(nr: i64) -> bool {
+    traps().iter().any(|t| matches!(t, Trap::Always(n) | Trap::IfCreate(n, _) | Trap::Observe(n) if *n == nr))
+}
+
+fn observed(nr: i64) -> bool {
+    traps().iter().any(|t| matches!(t, Trap::Observe(n) if *n == nr))
 }
 
 /// Whether the kernel has what the guard needs: user notification with
@@ -110,7 +121,117 @@ pub(crate) struct Setup {
     pub(crate) ruleset: OwnedFd,
 }
 
-/// One checked call for an executor.
+/// What the guard asks the supervisor's unrestricted thread for.
+pub(crate) enum Ask {
+    /// A metadata call (metanotify.rs): served and answered there.
+    Meta(libc::seccomp_notif),
+    /// What the guard keeps of a process.
+    Process(u32, mpsc::Sender<Result<Process, i32>>),
+    /// An `O_PATH` descriptor on a /proc path (a dirfd, `/proc/<pid>`).
+    Open(String, mpsc::Sender<Result<OwnedFd, i32>>),
+}
+
+/// A process as the guard needs it, opened by the unrestricted thread.
+pub(crate) struct Process {
+    /// To tell this process from a later one given the same pid (none on a
+    /// kernel that cannot open one for a thread: then nothing is kept).
+    pidfd: Option<OwnedFd>,
+    /// Its memory, for the paths its pointers name.
+    mem: std::fs::File,
+    /// Its cwd and the cwd's real path, when it has one (not deleted).
+    cwd: Option<(OwnedFd, Vec<u8>)>,
+    umask: u32,
+    /// Its root, as it sees it (its mount namespace).
+    root: OwnedFd,
+}
+
+/// In the unrestricted thread: open what the guard keeps of `pid`.
+pub(crate) fn process(pid: u32) -> Result<Process, i32> {
+    // The notification names a thread: PIDFD_THREAD (Linux 6.9) takes one, an
+    // older kernel only a thread-group leader.
+    const PIDFD_THREAD: libc::c_int = libc::O_EXCL;
+    let mut fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, PIDFD_THREAD) };
+    if fd < 0 {
+        fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+    }
+    // Everything below is read after the pidfd: what belongs to an earlier
+    // process at this pid cannot be filed under the new one.
+    let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).map_err(|_| libc::EACCES)?;
+    let status = std::fs::read(format!("/proc/{pid}/status")).map_err(|_| libc::EACCES)?;
+    let i = status.windows(6).position(|w| w == b"Umask:").ok_or(libc::EACCES)?;
+    let umask = status[i + 6..].iter().skip_while(|c| c.is_ascii_whitespace()).take_while(|c| c.is_ascii_digit()).fold(0u32, |a, c| a * 8 + (c - b'0') as u32);
+    let cwd = open_proc(&format!("/proc/{pid}/cwd")).ok().and_then(|fd| {
+        let real = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).ok()?;
+        let real = std::os::unix::ffi::OsStrExt::as_bytes(real.as_os_str()).to_vec();
+        (real.first() == Some(&b'/') && !real.ends_with(b" (deleted)")).then_some((fd, real))
+    });
+    let root = open_proc(&format!("/proc/{pid}/root"))?;
+    Ok(Process { pidfd, mem, cwd, umask, root })
+}
+
+/// Start the guard thread on `listener`. It restricts itself with the run's
+/// ruleset before it serves anything, and refuses every call if that fails
+/// (closed, never served unrestricted). It sends `ask` what it needs opened,
+/// and the metadata calls; dropping `ask` when the run is over ends the
+/// unrestricted thread too.
+pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>) {
+    let _ = std::thread::Builder::new().name("tartaros-guard".into()).spawn(move || {
+        let restricted = restrict_this_thread(setup.ruleset.as_raw_fd());
+        drop(setup.ruleset);
+        let mut g = Guard { matcher: setup.matcher, ask, procs: HashMap::new(), fd: listener.as_raw_fd() };
+        loop {
+            let mut pfd = libc::pollfd { fd: g.fd, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut pfd, 1, -1) } < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            if pfd.revents & libc::POLLIN == 0 {
+                return; // POLLHUP: no process of the run is left
+            }
+            let mut req: libc::seccomp_notif = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(g.fd, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut req) } != 0 {
+                continue; // the caller died before we read it (ENOENT), or EINTR
+            }
+            let nr = req.data.nr as i64;
+            if !serves(nr) {
+                let _ = g.ask.send(Ask::Meta(req));
+                continue;
+            }
+            if observed(nr) {
+                g.observe(&req);
+                continue;
+            }
+            if !restricted {
+                reply(g.fd, req.id, -libc::EACCES);
+                continue;
+            }
+            match g.decide(&req) {
+                Err(e) => reply(g.fd, req.id, -e),
+                Ok(job) => {
+                    if matches!(job.op, Exec::Open { blocking: true, .. }) {
+                        // A FIFO open waits for its other end, which may come
+                        // through this thread: on a thread of its own (it
+                        // inherits this one's Landlock domain).
+                        let l = listener.clone();
+                        let _ = std::thread::Builder::new().name("tartaros-guard-fifo".into()).spawn(move || run(job, l.as_raw_fd()));
+                        continue;
+                    }
+                    let renamed_dir = matches!(job.op, Exec::Rename { dir: true, .. });
+                    run(job, g.fd);
+                    if renamed_dir {
+                        // A kept cwd path may name the old place now.
+                        g.procs.clear();
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// One checked call.
 enum Exec {
     Open { parent: OwnedFd, name: CString, flags: i32, mode: u32, blocking: bool },
     /// Reopen an object reached through a magic link (`/proc/self/fd/1`,
@@ -120,7 +241,7 @@ enum Exec {
     Mknod { parent: OwnedFd, name: CString, mode: u32, dev: u64 },
     Symlink { target: CString, parent: OwnedFd, name: CString },
     Link { obj: OwnedFd, parent: OwnedFd, name: CString },
-    Rename { p1: OwnedFd, n1: CString, p2: OwnedFd, n2: CString, flags: u32 },
+    Rename { p1: OwnedFd, n1: CString, p2: OwnedFd, n2: CString, flags: u32, dir: bool },
 }
 
 struct Job {
@@ -130,84 +251,66 @@ struct Job {
     op: Exec,
 }
 
-/// The reader's side: patterns, the queue to the executors, and caches.
-pub(crate) struct Guard {
+struct Guard {
     matcher: HandoffMatcher,
-    jobs: mpsc::SyncSender<Job>,
-    /// The run's root as the agent sees it (`/proc/<pid>/root`): every
-    /// process of the run shares one mount namespace.
-    root: Option<OwnedFd>,
-    /// `/proc/<pid>/status` per process, for its umask.
-    status: HashMap<u32, std::fs::File>,
+    ask: mpsc::Sender<Ask>,
+    /// What is kept per process (by thread id, as notifications name them).
+    procs: HashMap<u32, Process>,
+    fd: RawFd,
 }
 
 impl Guard {
-    /// Start the executors on `listener`; they restrict themselves with the
-    /// run's ruleset before serving anything, and refuse every call if that
-    /// fails (closed, never served unrestricted).
-    pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>) -> Guard {
-        let (tx, rx) = mpsc::sync_channel::<Job>(1024);
-        let rx = Arc::new(Mutex::new(rx));
-        let ruleset = Arc::new(setup.ruleset);
-        for i in 0..EXECUTORS {
-            let rx = rx.clone();
-            let listener = listener.clone();
-            let ruleset = ruleset.clone();
-            let _ = std::thread::Builder::new().name(format!("tartaros-guard-{i}")).spawn(move || {
-                let ok = restrict_this_thread(ruleset.as_raw_fd());
-                drop(ruleset);
-                loop {
-                    let job = match rx.lock() {
-                        Ok(r) => match r.recv() {
-                            Ok(j) => j,
-                            Err(_) => return, // the reader is gone
-                        },
-                        Err(_) => return,
-                    };
-                    if !ok {
-                        reply(listener.as_raw_fd(), job.id, -libc::EACCES);
-                        continue;
-                    }
-                    if matches!(job.op, Exec::Open { blocking: true, .. }) {
-                        // A FIFO open waits for its other end, which may come
-                        // through this guard: on a thread of its own (it
-                        // inherits this one's Landlock domain).
-                        let l = listener.clone();
-                        let _ = std::thread::Builder::new().name("tartaros-guard-fifo".into()).spawn(move || run(job, l.as_raw_fd()));
-                        continue;
-                    }
-                    run(job, listener.as_raw_fd());
-                }
-            });
+    /// `umask`, `chdir`, `fchdir`, `execve`: forget what was kept (a umask or
+    /// cwd is shared by the threads of a process, a new image has new memory),
+    /// then let the call go on.
+    fn observe(&mut self, req: &libc::seccomp_notif) {
+        let nr = req.data.nr as i64;
+        if nr == libc::SYS_execve || nr == libc::SYS_execveat {
+            self.procs.remove(&req.pid);
+        } else {
+            self.procs.clear();
         }
-        Guard { matcher: setup.matcher, jobs: tx, root: None, status: HashMap::new() }
+        let mut resp = libc::seccomp_notif_resp { id: req.id, val: 0, error: 0, flags: libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32 };
+        unsafe { libc::ioctl(self.fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
     }
 
-    /// Serve one notification. `Some(error)` to answer now (0 never: a call
-    /// that goes ahead is answered by its executor), `None` when queued.
-    pub(crate) fn handle(&mut self, listener: RawFd, req: &libc::seccomp_notif) -> Option<i32> {
-        match self.decide(listener, req) {
-            Ok(job) => match self.jobs.send(job) {
-                Ok(()) => None,
-                Err(_) => Some(-libc::EACCES),
-            },
-            Err(e) => Some(-e),
+    /// What is kept of `pid`, opened now if it is not (or belongs to a process
+    /// that has since exited).
+    fn process(&mut self, pid: u32) -> Result<&Process, i32> {
+        let alive = |p: &Process| {
+            p.pidfd.as_ref().is_some_and(|fd| unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), 0, std::ptr::null::<libc::c_void>(), 0) } == 0)
+        };
+        if !self.procs.get(&pid).is_some_and(alive) {
+            let (tx, rx) = mpsc::channel();
+            self.ask.send(Ask::Process(pid, tx)).map_err(|_| libc::EACCES)?;
+            let p = rx.recv().map_err(|_| libc::EACCES)??;
+            if self.procs.len() > 4096 {
+                self.procs.clear();
+            }
+            self.procs.insert(pid, p);
         }
+        Ok(self.procs.get(&pid).expect("inserted above"))
     }
 
-    fn decide(&mut self, listener: RawFd, req: &libc::seccomp_notif) -> Result<Job, i32> {
+    fn open_proc(&self, path: String) -> Result<OwnedFd, i32> {
+        let (tx, rx) = mpsc::channel();
+        self.ask.send(Ask::Open(path, tx)).map_err(|_| libc::EACCES)?;
+        rx.recv().map_err(|_| libc::EACCES)?
+    }
+
+    fn decide(&mut self, req: &libc::seccomp_notif) -> Result<Job, i32> {
         let a = req.data.args;
         let nr = req.data.nr as i64;
         let pid = req.pid;
         let fd = |x: u64| x as i32 as i64;
+        #[cfg(target_arch = "x86_64")]
         let cwd = libc::AT_FDCWD as i64;
-        let creat = (libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC) as u64;
         let op = match nr {
             n if n == libc::SYS_openat => self.open(pid, fd(a[0]), a[1], a[2] as i32, a[3] as u32)?,
             #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_open => self.open(pid, cwd, a[0], a[1] as i32, a[2] as u32)?,
             #[cfg(target_arch = "x86_64")]
-            n if n == libc::SYS_creat => self.open(pid, cwd, a[0], creat as i32, a[1] as u32)?,
+            n if n == libc::SYS_creat => self.open(pid, cwd, a[0], libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC, a[1] as u32)?,
             n if n == libc::SYS_mkdirat => self.mkdir(pid, fd(a[0]), a[1], a[2] as u32)?,
             #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_mkdir => self.mkdir(pid, cwd, a[0], a[1] as u32)?,
@@ -227,39 +330,60 @@ impl Guard {
             n if n == libc::SYS_rename => self.rename(pid, cwd, a[0], cwd, a[1], 0)?,
             _ => return Err(libc::ENOSYS),
         };
-        let _ = creat;
         let (umask, cloexec) = match &op {
-            Exec::Open { flags, .. } | Exec::Reopen { flags, .. } => (self.umask(pid)?, flags & libc::O_CLOEXEC != 0),
-            Exec::Mkdir { .. } | Exec::Mknod { .. } => (self.umask(pid)?, false),
+            Exec::Open { flags, .. } | Exec::Reopen { flags, .. } => (self.process(pid)?.umask, flags & libc::O_CLOEXEC != 0),
+            Exec::Mkdir { .. } | Exec::Mknod { .. } => (self.process(pid)?.umask, false),
             _ => (0, false),
         };
-        // The pid could have been reused while we read its memory and its /proc.
+        // The pid could have been reused while we read its memory.
         let mut id = req.id;
-        if unsafe { libc::ioctl(listener, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id) } != 0 {
+        if unsafe { libc::ioctl(self.fd, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id) } != 0 {
             return Err(libc::ENOENT);
         }
         Ok(Job { id: req.id, umask, cloexec, op })
     }
 
+    /// A NUL-terminated path from the process's memory, up to PATH_MAX. A
+    /// kept memory descriptor that reads nothing is of an image the process
+    /// has left: opened again once.
+    fn read_path(&mut self, pid: u32, addr: u64) -> Result<CString, i32> {
+        if addr == 0 {
+            return Err(libc::EFAULT);
+        }
+        for attempt in 0..2 {
+            let r = read_cstr(&self.process(pid)?.mem, addr);
+            match r {
+                Err(libc::EFAULT) if attempt == 0 => {
+                    self.procs.remove(&pid);
+                }
+                r => return r,
+            }
+        }
+        Err(libc::EFAULT)
+    }
+
     fn open(&mut self, pid: u32, dirfd: i64, ptr: u64, flags: i32, mode: u32) -> Result<Exec, i32> {
-        let path = read_path(pid, ptr)?;
+        let path = self.read_path(pid, ptr)?;
         let mut place = self.place(pid, Start::Dirfd(dirfd), path.as_bytes())?;
         let follow = flags & libc::O_NOFOLLOW == 0 && flags & (libc::O_CREAT | libc::O_EXCL) != (libc::O_CREAT | libc::O_EXCL);
         let mut blocking = false;
         // The last component, as the kernel would take it: a symlink there is
         // followed (to wherever it points, which is the name then made).
         for _ in 0..MAX_SYMLINKS {
+            if is_procfs(&place.parent) {
+                // `/proc/<pid>/fd/1` and friends (`/dev/stdout`): an object of
+                // the agent's, no name made. Looked up by the unrestricted
+                // thread (this one's Landlock domain cannot see another's
+                // /proc), reopened here under the run's ruleset.
+                let obj = self.open_proc(format!("/proc/self/fd/{}/{}", place.parent.as_raw_fd(), String::from_utf8_lossy(place.name.as_bytes())))?;
+                return Ok(Exec::Reopen { obj, flags });
+            }
             let st = match fstatat(&place.parent, &place.name) {
                 Ok(st) => st,
                 Err(_) => break, // absent: the name is made here
             };
             let kind = st.st_mode & libc::S_IFMT;
             if kind == libc::S_IFLNK && follow {
-                if is_procfs(&place.parent) {
-                    // `/proc/<pid>/fd/1` and friends: a magic link to an object.
-                    let obj = openat(&place.parent, &place.name, libc::O_PATH | libc::O_CLOEXEC)?;
-                    return Ok(Exec::Reopen { obj, flags });
-                }
                 let target = readlinkat(&place.parent, &place.name)?;
                 let start = Start::Fd(place.parent);
                 place = self.place(pid, start, &target)?;
@@ -277,7 +401,8 @@ impl Guard {
     }
 
     fn mkdir(&mut self, pid: u32, dirfd: i64, ptr: u64, mode: u32) -> Result<Exec, i32> {
-        let place = self.place(pid, Start::Dirfd(dirfd), read_path(pid, ptr)?.as_bytes())?;
+        let path = self.read_path(pid, ptr)?;
+        let place = self.place(pid, Start::Dirfd(dirfd), path.as_bytes())?;
         // A directory may be made at an ancestor's name (`.claude`, `.git`): it
         // is empty, and what goes in it is checked name by name.
         if self.matcher.protected(&place.real) {
@@ -287,7 +412,8 @@ impl Guard {
     }
 
     fn mknod(&mut self, pid: u32, dirfd: i64, ptr: u64, mode: u32, dev: u64) -> Result<Exec, i32> {
-        let place = self.place(pid, Start::Dirfd(dirfd), read_path(pid, ptr)?.as_bytes())?;
+        let path = self.read_path(pid, ptr)?;
+        let place = self.place(pid, Start::Dirfd(dirfd), path.as_bytes())?;
         if self.matcher.protected(&place.real) {
             return Err(libc::EACCES);
         }
@@ -295,8 +421,9 @@ impl Guard {
     }
 
     fn symlink(&mut self, pid: u32, target: u64, dirfd: i64, ptr: u64) -> Result<Exec, i32> {
-        let target = read_path(pid, target)?;
-        let place = self.place(pid, Start::Dirfd(dirfd), read_path(pid, ptr)?.as_bytes())?;
+        let target = self.read_path(pid, target)?;
+        let path = self.read_path(pid, ptr)?;
+        let place = self.place(pid, Start::Dirfd(dirfd), path.as_bytes())?;
         // Also at an ancestor's name: `.claude -> decoy/` would hand a trusted
         // tool the decoy's settings.json (macOS refuses the same).
         if self.matcher.protected(&place.real) || self.matcher.holds_protected(&place.real) {
@@ -306,15 +433,15 @@ impl Guard {
     }
 
     fn link(&mut self, pid: u32, olddirfd: i64, oldptr: u64, newdirfd: i64, newptr: u64, flags: i32) -> Result<Exec, i32> {
-        let old = read_path(pid, oldptr)?;
+        let old = self.read_path(pid, oldptr)?;
         let obj = if old.as_bytes().is_empty() {
             if flags & libc::AT_EMPTY_PATH == 0 {
                 return Err(libc::ENOENT);
             }
             if olddirfd == libc::AT_FDCWD as i64 {
-                open_proc(&format!("/proc/{pid}/cwd"))?
+                self.open_proc(format!("/proc/{pid}/cwd"))?
             } else if olddirfd >= 0 {
-                open_proc(&format!("/proc/{pid}/fd/{olddirfd}"))?
+                self.open_proc(format!("/proc/{pid}/fd/{olddirfd}"))?
             } else {
                 return Err(libc::EBADF);
             }
@@ -323,7 +450,8 @@ impl Guard {
             let nofollow = if flags & libc::AT_SYMLINK_FOLLOW != 0 { 0 } else { libc::O_NOFOLLOW };
             openat(&p.parent, &p.name, libc::O_PATH | libc::O_CLOEXEC | nofollow)?
         };
-        let place = self.place(pid, Start::Dirfd(newdirfd), read_path(pid, newptr)?.as_bytes())?;
+        let new = self.read_path(pid, newptr)?;
+        let place = self.place(pid, Start::Dirfd(newdirfd), new.as_bytes())?;
         if self.matcher.protected(&place.real) {
             return Err(libc::EACCES);
         }
@@ -331,61 +459,30 @@ impl Guard {
     }
 
     fn rename(&mut self, pid: u32, d1: i64, ptr1: u64, d2: i64, ptr2: u64, flags: u64) -> Result<Exec, i32> {
-        let a = self.place(pid, Start::Dirfd(d1), read_path(pid, ptr1)?.as_bytes())?;
-        let b = self.place(pid, Start::Dirfd(d2), read_path(pid, ptr2)?.as_bytes())?;
+        let p1 = self.read_path(pid, ptr1)?;
+        let p2 = self.read_path(pid, ptr2)?;
+        let a = self.place(pid, Start::Dirfd(d1), p1.as_bytes())?;
+        let b = self.place(pid, Start::Dirfd(d2), p2.as_bytes())?;
+        let kind = |p: &Place| fstatat(&p.parent, &p.name).map(|st| st.st_mode & libc::S_IFMT).ok();
+        let (ka, kb) = (kind(&a), kind(&b));
         // What lands at `to` is `from`: refused onto a handoff name, and onto an
         // ancestor's name unless it is a plain file (a directory or a symlink
         // would bring its contents along unchecked).
-        let refused = |to: &Place, from: &Place| -> bool {
-            if self.matcher.protected(&to.real) {
-                return true;
-            }
-            if self.matcher.holds_protected(&to.real) {
-                return fstatat(&from.parent, &from.name).map_or(true, |st| st.st_mode & libc::S_IFMT != libc::S_IFREG);
-            }
-            false
+        let refused = |to: &Place, from_kind: Option<u32>| -> bool {
+            self.matcher.protected(&to.real) || (self.matcher.holds_protected(&to.real) && from_kind != Some(libc::S_IFREG))
         };
-        if refused(&b, &a) || (flags & RENAME_EXCHANGE != 0 && refused(&a, &b)) {
+        if refused(&b, ka) || (flags & RENAME_EXCHANGE != 0 && refused(&a, kb)) {
             return Err(libc::EACCES);
         }
-        // The executor is in the supervisor's mount namespace, where the
-        // agent's read-only binds (a `--write-deny` dir) are not mount points:
-        // the kernel would not refuse moving one there. Refuse it here, as the
-        // agent's own rename would have been (EBUSY).
+        // This thread is in the supervisor's mount namespace, where the agent's
+        // read-only binds (a `--write-deny` dir) are not mount points: the kernel
+        // would not refuse moving one here. Refuse it as the agent's own rename
+        // would have been (EBUSY).
         if mount_point(&a)? || mount_point(&b)? {
             return Err(libc::EBUSY);
         }
-        Ok(Exec::Rename { p1: a.parent, n1: a.name, p2: b.parent, n2: b.name, flags: flags as u32 })
-    }
-
-    fn umask(&mut self, pid: u32) -> Result<u32, i32> {
-        use std::os::unix::fs::FileExt;
-        for _ in 0..2 {
-            let f = match self.status.get(&pid) {
-                Some(f) => f,
-                None => {
-                    let f = std::fs::File::open(format!("/proc/{pid}/status")).map_err(|_| libc::EACCES)?;
-                    if self.status.len() > 4096 {
-                        self.status.clear();
-                    }
-                    self.status.entry(pid).or_insert(f)
-                }
-            };
-            let mut buf = [0u8; 512];
-            match f.read_at(&mut buf, 0) {
-                Ok(n) if n > 0 => {
-                    let s = &buf[..n];
-                    let i = s.windows(6).position(|w| w == b"Umask:").ok_or(libc::EACCES)?;
-                    let v = s[i + 6..].iter().skip_while(|c| c.is_ascii_whitespace()).take_while(|c| c.is_ascii_digit()).fold(0u32, |acc, c| acc * 8 + (c - b'0') as u32);
-                    return Ok(v);
-                }
-                // A process that has exited since (its pid maybe reused): open again.
-                _ => {
-                    self.status.remove(&pid);
-                }
-            }
-        }
-        Err(libc::EACCES)
+        let dir = ka == Some(libc::S_IFDIR) || kb == Some(libc::S_IFDIR);
+        Ok(Exec::Rename { p1: a.parent, n1: a.name, p2: b.parent, n2: b.name, flags: flags as u32, dir })
     }
 
     /// The directory a path's last component is made in, as the kernel would
@@ -403,13 +500,19 @@ impl Guard {
             Some(i) => (Some(&trimmed[..i]), &trimmed[i + 1..]),
             None => (None, trimmed),
         };
+        // The name with its trailing slashes: `open("a/", O_CREAT)` must fail
+        // as it would have (EISDIR), and `mkdir("a/")` still work.
+        let name = CString::new(&path[trimmed_len - last.len()..]).map_err(|_| libc::EINVAL)?;
+        if let Some((parent, real_dir)) = self.parent_fast(pid, &start, path[0] == b'/', dir)? {
+            return Ok(Place { parent, name, real: join(real_dir, last) });
+        }
         let base: OwnedFd = if path[0] == b'/' {
-            self.root(pid)?
+            self.process(pid)?.root.try_clone().map_err(|_| libc::EMFILE)?
         } else {
             match start {
                 Start::Fd(f) => f,
-                Start::Dirfd(d) if d == libc::AT_FDCWD as i64 => open_proc(&format!("/proc/{pid}/cwd"))?,
-                Start::Dirfd(d) if d >= 0 => open_proc(&format!("/proc/{pid}/fd/{d}"))?,
+                Start::Dirfd(d) if d == libc::AT_FDCWD as i64 => self.open_proc(format!("/proc/{pid}/cwd"))?,
+                Start::Dirfd(d) if d >= 0 => self.open_proc(format!("/proc/{pid}/fd/{d}"))?,
                 Start::Dirfd(_) => return Err(libc::EBADF),
             }
         };
@@ -421,51 +524,72 @@ impl Guard {
             None | Some(b"") => base,
             Some(d) => self.open_dir(pid, base, d)?,
         };
-        let mut real = std::fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))
+        let real = std::fs::read_link(format!("/proc/self/fd/{}", parent.as_raw_fd()))
             .map(|p| std::os::unix::ffi::OsStrExt::as_bytes(p.as_os_str()).to_vec())
             .map_err(|_| libc::EACCES)?;
         if real.first() != Some(&b'/') {
             return Err(libc::EACCES);
         }
-        if real != b"/" {
-            real.push(b'/');
-        }
-        real.extend_from_slice(last);
-        // The name with its trailing slashes: `open("a/", O_CREAT)` must fail
-        // as it would have (EISDIR), and `mkdir("a/")` still work.
-        let name = CString::new(&path[trimmed.len() - last.len()..]).map_err(|_| libc::EINVAL)?;
-        Ok(Place { parent, name, real })
+        Ok(Place { parent, name, real: join(real, last) })
     }
 
-    fn root(&mut self, pid: u32) -> Result<OwnedFd, i32> {
-        if self.root.is_none() {
-            self.root = Some(open_proc(&format!("/proc/{pid}/root"))?);
+    /// The common case in one `openat2` and no readback: a directory reached
+    /// from the agent's root (an absolute path) or its kept cwd, with no `..`,
+    /// refusing any symlink on the way. Opened that way, its lexical path is
+    /// its real path. `None` sends the caller the long way (a dirfd, a
+    /// symlink, `..`, a cwd that has none).
+    fn parent_fast(&mut self, pid: u32, start: &Start, absolute: bool, dir: Option<&[u8]>) -> Result<Option<(OwnedFd, Vec<u8>)>, i32> {
+        if !absolute && !matches!(start, Start::Dirfd(d) if *d == libc::AT_FDCWD as i64) {
+            return Ok(None);
         }
-        let r = self.root.as_ref().expect("set above");
-        r.try_clone().map_err(|_| libc::EMFILE)
+        let d = dir.unwrap_or(b"");
+        let mut norm: Vec<u8> = Vec::with_capacity(d.len());
+        for c in d.split(|b| *b == b'/').filter(|c| !c.is_empty() && *c != b".") {
+            if c == b".." {
+                return Ok(None);
+            }
+            if !norm.is_empty() {
+                norm.push(b'/');
+            }
+            norm.extend_from_slice(c);
+        }
+        let p = self.process(pid)?;
+        let (base, prefix): (RawFd, &[u8]) = if absolute {
+            (p.root.as_raw_fd(), b"")
+        } else {
+            match &p.cwd {
+                Some((fd, real)) => (fd.as_raw_fd(), real.as_slice()),
+                None => return Ok(None),
+            }
+        };
+        let rel = CString::new(if norm.is_empty() { b".".to_vec() } else { norm.clone() }).map_err(|_| libc::EINVAL)?;
+        let parent = match openat2_nosym(base, &rel) {
+            Ok(fd) => fd,
+            Err(libc::ELOOP | libc::ENOSYS | libc::EXDEV) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let mut real = Vec::with_capacity(prefix.len() + norm.len() + 1);
+        real.extend_from_slice(if prefix == b"/" { b"" } else { prefix });
+        if !norm.is_empty() {
+            real.push(b'/');
+            real.extend_from_slice(&norm);
+        }
+        if real.is_empty() {
+            real.push(b'/');
+        }
+        Ok(Some((parent, real)))
     }
 
     /// Open the directory `dir` from `base`: one `openat2` that refuses any
-    /// symlink (the common case), else a walk that follows them as the kernel
-    /// would for the agent: an absolute target from the agent's root, and
-    /// `/proc/self` as the agent itself.
+    /// symlink, else a walk that follows them as the kernel would for the
+    /// agent: an absolute target from the agent's root, `/proc/self` as the
+    /// agent itself.
     fn open_dir(&mut self, pid: u32, base: OwnedFd, dir: &[u8]) -> Result<OwnedFd, i32> {
         let c = CString::new(dir).map_err(|_| libc::EINVAL)?;
-        #[repr(C)]
-        struct OpenHow {
-            flags: u64,
-            mode: u64,
-            resolve: u64,
-        }
-        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
-        let how = OpenHow { flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_NO_SYMLINKS };
-        let fd = unsafe { libc::syscall(SYS_OPENAT2, base.as_raw_fd(), c.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
-        if fd >= 0 {
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
-        }
-        match errno() {
-            libc::ELOOP | libc::ENOSYS | libc::EXDEV => self.walk(pid, base, dir),
-            e => Err(e),
+        match openat2_nosym(base.as_raw_fd(), &c) {
+            Ok(fd) => Ok(fd),
+            Err(libc::ELOOP | libc::ENOSYS | libc::EXDEV) => self.walk(pid, base, dir),
+            Err(e) => Err(e),
         }
     }
 
@@ -476,6 +600,22 @@ impl Guard {
         while let Some(c) = todo.pop_front() {
             if c == b"." {
                 continue;
+            }
+            if is_procfs(&cur) {
+                // The rest is in /proc, where this thread's Landlock domain cannot
+                // see the agent's entries: the unrestricted thread resolves it
+                // whole (magic links included), `self` as the agent.
+                let mut p = match c.as_slice() {
+                    b"self" => format!("/proc/{pid}"),
+                    b"thread-self" => format!("/proc/{pid}/task/{pid}"),
+                    _ => format!("/proc/self/fd/{}/{}", cur.as_raw_fd(), String::from_utf8_lossy(&c)),
+                };
+                for rest in todo.drain(..) {
+                    p.push('/');
+                    p.push_str(&String::from_utf8_lossy(&rest));
+                }
+                cur = self.open_proc(p)?;
+                break;
             }
             let name = CString::new(c.clone()).map_err(|_| libc::EINVAL)?;
             let next = openat(&cur, &name, libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)?;
@@ -488,17 +628,9 @@ impl Guard {
             if links > MAX_SYMLINKS {
                 return Err(libc::ELOOP);
             }
-            if is_procfs(&cur) {
-                cur = match c.as_slice() {
-                    b"self" => open_proc(&format!("/proc/{pid}"))?,
-                    b"thread-self" => open_proc(&format!("/proc/{pid}/task/{pid}"))?,
-                    _ => openat(&cur, &name, libc::O_PATH | libc::O_CLOEXEC)?, // a magic link
-                };
-                continue;
-            }
             let target = readlinkat(&cur, &name)?;
             if target.first() == Some(&b'/') {
-                cur = self.root(pid)?;
+                cur = self.process(pid)?.root.try_clone().map_err(|_| libc::EMFILE)?;
             }
             for (i, t) in components(&target).enumerate() {
                 todo.insert(i, t);
@@ -522,6 +654,14 @@ struct Place {
     real: Vec<u8>,
 }
 
+fn join(mut dir: Vec<u8>, last: &[u8]) -> Vec<u8> {
+    if dir != b"/" {
+        dir.push(b'/');
+    }
+    dir.extend_from_slice(last);
+    dir
+}
+
 /// Is the entry a mount point in the agent's view? Looked up through the
 /// agent's own mounts (the parent came from its cwd, dirfd or root), the
 /// entry is on another mount than its directory.
@@ -538,11 +678,29 @@ fn mount_point(p: &Place) -> Result<bool, i32> {
     })
 }
 
+/// `openat2(dir, path, O_PATH|O_DIRECTORY, RESOLVE_NO_SYMLINKS)`.
+fn openat2_nosym(dir: RawFd, path: &CString) -> Result<OwnedFd, i32> {
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    let how = OpenHow { flags: (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_NO_SYMLINKS };
+    let fd = unsafe { libc::syscall(SYS_OPENAT2, dir, path.as_ptr(), &how as *const OpenHow, std::mem::size_of::<OpenHow>()) };
+    if fd < 0 {
+        return Err(errno());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+}
+
 fn components(p: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     p.split(|b| *b == b'/').filter(|c| !c.is_empty()).map(<[u8]>::to_vec)
 }
 
-/// In an executor: perform the call and answer the agent.
+/// Perform the call (on this thread, with the run's Landlock ruleset) and
+/// answer the agent.
 fn run(job: Job, listener: RawFd) {
     unsafe { libc::umask(job.umask as libc::mode_t) };
     let r: Result<Option<OwnedFd>, i32> = unsafe {
@@ -563,7 +721,7 @@ fn run(job: Job, listener: RawFd) {
                 let p = CString::new(format!("/proc/self/fd/{}", obj.as_raw_fd())).expect("no NUL");
                 ok(libc::linkat(libc::AT_FDCWD, p.as_ptr(), parent.as_raw_fd(), name.as_ptr(), libc::AT_SYMLINK_FOLLOW))
             }
-            Exec::Rename { p1, n1, p2, n2, flags } => ok(libc::syscall(
+            Exec::Rename { p1, n1, p2, n2, flags, .. } => ok(libc::syscall(
                 libc::SYS_renameat2,
                 p1.as_raw_fd(),
                 n1.as_ptr(),
@@ -623,9 +781,9 @@ fn add_fd(listener: RawFd, id: u64, fd: OwnedFd, cloexec: bool) {
     unsafe { libc::ioctl(listener, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
 }
 
-/// In an executor thread, before it serves: its own fs context (for the
-/// agent's umask), no capabilities, no_new_privs, and the run's Landlock
-/// ruleset. All per thread: the rest of the supervisor is untouched.
+/// In the guard thread, before it serves: its own fs context (for the agent's
+/// umask), no capabilities, no_new_privs, and the run's Landlock ruleset. All
+/// per thread: the rest of the supervisor is untouched.
 fn restrict_this_thread(ruleset: RawFd) -> bool {
     unsafe {
         if libc::unshare(libc::CLONE_FS) != 0 {
@@ -639,24 +797,21 @@ fn restrict_this_thread(ruleset: RawFd) -> bool {
     }
 }
 
-fn read_path(pid: u32, addr: u64) -> Result<CString, i32> {
-    if addr == 0 {
-        return Err(libc::EFAULT);
-    }
+/// A NUL-terminated string at `addr` in a process's memory, never read
+/// across a page boundary (the next page may be unmapped).
+fn read_cstr(mem: &std::fs::File, addr: u64) -> Result<CString, i32> {
+    use std::os::unix::fs::FileExt;
     let max = libc::PATH_MAX as usize;
     let mut out: Vec<u8> = Vec::with_capacity(128);
     let mut at = addr;
     let mut buf = [0u8; 4096];
     loop {
-        // Never across a page boundary: the next page may be unmapped.
         let want = (4096 - (at as usize & 4095)).min(max + 1 - out.len());
-        let local = libc::iovec { iov_base: buf.as_mut_ptr() as *mut libc::c_void, iov_len: want };
-        let remote = libc::iovec { iov_base: at as *mut libc::c_void, iov_len: want };
-        let n = unsafe { libc::process_vm_readv(pid as libc::pid_t, &local, 1, &remote, 1, 0) };
-        if n <= 0 {
+        let n = mem.read_at(&mut buf[..want], at).map_err(|_| libc::EFAULT)?;
+        if n == 0 {
             return Err(libc::EFAULT);
         }
-        let got = &buf[..n as usize];
+        let got = &buf[..n];
         if let Some(z) = got.iter().position(|b| *b == 0) {
             out.extend_from_slice(&got[..z]);
             return CString::new(out).map_err(|_| libc::EINVAL);
@@ -669,7 +824,8 @@ fn read_path(pid: u32, addr: u64) -> Result<CString, i32> {
     }
 }
 
-fn open_proc(p: &str) -> Result<OwnedFd, i32> {
+/// In the unrestricted thread: an `O_PATH` descriptor on a /proc path.
+pub(crate) fn open_proc(p: &str) -> Result<OwnedFd, i32> {
     let c = CString::new(p).map_err(|_| libc::EINVAL)?;
     let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
     if fd < 0 {

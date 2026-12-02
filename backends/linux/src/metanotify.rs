@@ -100,7 +100,7 @@ pub(crate) fn compile(meta: bool, guard: bool) -> Filter {
         use crate::handoffguard::Trap;
         for t in crate::handoffguard::traps() {
             match t {
-                Trap::Always(nr) => {
+                Trap::Always(nr) | Trap::Observe(nr) => {
                     p.push(ins(JEQ, 0, 1, nr as u32));
                     p.push(ins(RET, 0, 0, notif));
                 }
@@ -185,14 +185,44 @@ pub(crate) unsafe fn install_in_child(f: &Filter, sock: RawFd) -> std::io::Resul
 
 /// In the parent: wait for the listener on a thread and serve it until every
 /// process of the run is gone. `grants` are the run's Landlock write grants.
+/// With the trust-handoff guard (handoffguard.rs) the guard thread takes the
+/// notifications and this one serves it what needs no Landlock domain: the
+/// metadata calls and the /proc descriptors of the run's processes.
 pub(crate) fn serve(parent: OwnedFd, grants: Vec<PathBuf>, guard: Option<crate::handoffguard::Setup>) {
     let _ = std::thread::Builder::new().name("tartaros-meta".into()).spawn(move || {
         drop_thread_capabilities();
         let Some(listener) = receive(&parent) else { return };
         drop(parent);
-        let listener = std::sync::Arc::new(listener);
-        let mut guard = guard.map(|g| crate::handoffguard::Guard::start(g, listener.clone()));
+        // Wake the agent and the serving thread on the same CPU (Linux 6.6;
+        // ignored before): a call and its answer cost no cross-CPU wake-up.
+        const SECCOMP_IOCTL_NOTIF_SET_FLAGS: libc::c_ulong = 0x4008_2104;
+        const SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: libc::c_ulong = 1;
+        unsafe { libc::ioctl(listener.as_raw_fd(), SECCOMP_IOCTL_NOTIF_SET_FLAGS as _, SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP) };
         let s = Server { grants };
+        let answer = |fd: RawFd, req: &libc::seccomp_notif| {
+            let error = s.handle(fd, req);
+            let mut resp = libc::seccomp_notif_resp { id: req.id, val: 0, error, flags: 0 };
+            unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
+        };
+        if let Some(setup) = guard {
+            use crate::handoffguard::{self as hg, Ask};
+            let listener = std::sync::Arc::new(listener);
+            let (tx, rx) = std::sync::mpsc::channel::<Ask>();
+            hg::start(setup, listener.clone(), tx);
+            // Until the guard thread is gone (it drops its sender at the end).
+            while let Ok(ask) = rx.recv() {
+                match ask {
+                    Ask::Meta(req) => answer(listener.as_raw_fd(), &req),
+                    Ask::Process(pid, back) => {
+                        let _ = back.send(hg::process(pid));
+                    }
+                    Ask::Open(path, back) => {
+                        let _ = back.send(hg::open_proc(&path));
+                    }
+                }
+            }
+            return;
+        }
         loop {
             let mut pfd = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
             let n = unsafe { libc::poll(&mut pfd, 1, -1) };
@@ -209,15 +239,7 @@ pub(crate) fn serve(parent: OwnedFd, grants: Vec<PathBuf>, guard: Option<crate::
             if unsafe { libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_RECV, &mut req) } != 0 {
                 continue; // the caller died before we read it (ENOENT), or EINTR
             }
-            let error = match guard.as_mut() {
-                Some(g) if crate::handoffguard::serves(req.data.nr as i64) => match g.handle(listener.as_raw_fd(), &req) {
-                    Some(e) => e,
-                    None => continue, // an executor answers it
-                },
-                _ => s.handle(listener.as_raw_fd(), &req),
-            };
-            let mut resp = libc::seccomp_notif_resp { id: req.id, val: 0, error, flags: 0 };
-            unsafe { libc::ioctl(listener.as_raw_fd(), libc::SECCOMP_IOCTL_NOTIF_SEND, &mut resp) };
+            answer(listener.as_raw_fd(), &req);
         }
     });
 }

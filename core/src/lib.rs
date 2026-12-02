@@ -171,6 +171,14 @@ pub struct Policy {
     /// editing one's own dotfiles in the box; turn it on when the workspace is not
     /// a dotfiles repo and that surface is in scope.
     pub protect_home_handoff: bool,
+    /// Linux: also refuse trust-handoff names the agent makes during the run
+    /// at any depth below a writable root (`.claude/settings.json` in a nested
+    /// project that had none), through the seccomp-notify guard. Landlock alone
+    /// holds the names that exist at start and the absent top-level ones. The
+    /// CLI turns it on by default and `--allow-nested-handoff` turns it off; off
+    /// in `Policy::default()` for library callers, like `protect_home_handoff`.
+    /// Ignored on macOS, where the Seatbelt patterns already match any depth.
+    pub protect_nested_handoff: bool,
     /// Security bench only (`--mutate`, feature `mutation-testing`): drop the
     /// whole trust-handoff set, to prove the corpus notices. Not in a normal build.
     #[cfg(feature = "mutation-testing")]
