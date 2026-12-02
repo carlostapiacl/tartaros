@@ -17,7 +17,7 @@ tartaros run [options] -- <command> [args...]
 | `--write DIR` | a writable root (repeatable; relative paths resolve against the cwd) |
 | `--write-deny DIR` | deny writes to this path inside a writable root (deny-inside-allow; repeatable) |
 | `--read-deny DIR` | deny reads of this path (secrets; repeatable) |
-| `--read-allow DIR` | re-allow reads of a branch inside a read-deny (deepest rule wins; repeatable) |
+| `--read-allow DIR` | re-allow reads of a branch inside a read-deny (deepest rule wins; repeatable). `--read-deny /` with `--read-allow` for the system directories makes an allowlist: the run reads only those and its writable roots |
 | `--materialize` | pre-create absent top-level trust-handoff placeholders so the Linux carve protects them |
 
 **Network**

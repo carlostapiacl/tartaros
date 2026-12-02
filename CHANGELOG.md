@@ -20,6 +20,13 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   both), the way `sudo` does. Nothing changes when stdin is not a terminal or the
   launcher runs in the background. The same complaints against sandbox-runtime:
   anthropics/sandbox-runtime#419 (raw mode on macOS) and #642 (SIGWINCH on Linux).
+- **`--read-deny /` runs on macOS.** Denying every read and re-allowing only what
+  the run needs (`--read-deny / --read-allow /usr --read-allow /bin …`) aborted every
+  program on macOS with SIGABRT and no message: dyld opens the root directory itself
+  before it loads anything. A read-deny of `/` now keeps reading `/` itself allowed,
+  which lists only the top-level names; their contents stay denied, metadata
+  included. Linux already ran it. This is the allowlist asked for in
+  anthropics/sandbox-runtime#2 and #148.
 
 ## [0.1.0-alpha.28] — 2026-11-30
 
