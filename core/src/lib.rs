@@ -6,6 +6,8 @@
 
 #[cfg(unix)]
 pub mod signals;
+#[cfg(unix)]
+pub mod tty;
 
 use std::path::PathBuf;
 #[cfg(test)]

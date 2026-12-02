@@ -1387,12 +1387,16 @@ fn confined_command(
         cmd.env_clear();
         cmd.envs(env);
     }
+    let launcher = tartaros_core::tty::launcher_group();
     unsafe {
         cmd.pre_exec(move || {
             // Own process group so the supervisor can signal the whole tree.
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // ...and the terminal's foreground job, so a TUI is not stopped by
+            // SIGTTOU/SIGTTIN and gets SIGWINCH.
+            tartaros_core::tty::take_in_child(launcher);
             // Join the cgroup BEFORE any PID-namespace unshare: inside a new PID
             // namespace getpid() returns the namespaced pid (1), which is not what
             // cgroup.procs expects. Joining here (host pid) and letting the agent
@@ -1580,7 +1584,9 @@ fn supervise(
     collectors: &mut [Box<dyn Collector>],
     sink: &mut dyn EffectSink,
 ) -> i32 {
+    let group = child.id() as libc::pid_t;
     let code = supervise_run(child, timeout, cgroup_dir, collectors, sink);
+    tartaros_core::tty::give_back(group);
     tartaros_core::signals::restore();
     code
 }
@@ -1632,6 +1638,7 @@ fn supervise_run(
                 return exit_code_of(status);
             }
             Ok(None) => {
+                tartaros_core::tty::follow_stop(pid);
                 for sig in tartaros_core::signals::take() {
                     kill_group(sig);
                 }

@@ -10,6 +10,16 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 - `*.example.com` in `--allow-domain`, `--settings` `allowedDomains` and policy files now matches
   the subdomains, as in sandbox-runtime. Before 0.1.0-alpha.28 it was accepted and never matched
   anything (the broker only knew `.example.com`); 0.1.0-alpha.28 rejected it.
+- **A TUI under `tartaros run` works from a terminal.** The run has a process group
+  of its own, which left it a background job of the launcher's terminal: putting the
+  terminal in raw mode (`stty raw`, the first thing vim, less or an agent's
+  interactive UI does) stopped it with SIGTTOU, a read stopped it with SIGTTIN, and a
+  resize's SIGWINCH never reached it. The run is now the terminal's foreground job
+  when the launcher was, and the terminal goes back to the launcher when the run
+  ends. Ctrl-Z suspends the run and tartaros with it, as a shell job (`fg` continues
+  both), the way `sudo` does. Nothing changes when stdin is not a terminal or the
+  launcher runs in the background. The same complaints against sandbox-runtime:
+  anthropics/sandbox-runtime#419 (raw mode on macOS) and #642 (SIGWINCH on Linux).
 
 ## [0.1.0-alpha.28] — 2026-11-30
 
