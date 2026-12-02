@@ -5,6 +5,17 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux on aarch64: a rename went around the trust-handoff guard.** aarch64
+  has `renameat` (syscall 38), which glibc's and musl's `rename` call there, and
+  the guard's filter only sent it to the supervisor on x86_64 (the libc crate
+  does not name it). A rename onto any protected name, `.git/config` and
+  `.claude/settings.json` included, was made by the kernel unchecked inside a
+  writable root. Since the guard shipped (0.1.0-alpha.30) on linux-arm64. Found
+  when the 0.1.0-alpha.31 release build ran the new `git init` tests on an arm64
+  runner; that release was not published. CI now runs the Linux job on arm64 too.
+
 ## [0.1.0-alpha.31] — 2026-12-02
 
 ### Fixed
