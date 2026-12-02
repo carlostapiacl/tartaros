@@ -32,6 +32,11 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 - `--private-tmp` is listed with the filesystem options and documented for Linux too:
   the run gets a private, writable `TMPDIR` there as well (measured on Linux 7.1), while
   `/tmp` stays read-only; only macOS also scopes AF_UNIX to it.
+- **Linux: nested write denies on paths that do not exist yet start the run.**
+  `--write-deny W/.goose --write-deny W/.goose/agents`, in that order, planted
+  the outer placeholder and then failed on the inner one (`Not a directory`),
+  so the run refused to start. goose's launcher hook passes such a pair. The
+  outer placeholder already holds the inner path; it is no longer planted again.
 
 ## [0.1.0-alpha.28] — 2026-11-30
 

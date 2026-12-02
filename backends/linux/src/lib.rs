@@ -734,6 +734,12 @@ fn create_placeholders(policy: &Policy, absent_denies: &[PathBuf]) -> Result<(Pl
             appeared.push(d.clone());
             continue;
         }
+        // Below a placeholder this loop already planted (`.goose` before
+        // `.goose/agents`): that read-only file already holds it, since nothing
+        // can be created under a file, and planting again would fail on it.
+        if made.0.iter().any(|m| d.starts_with(m)) {
+            continue;
+        }
         let p = first_missing(d);
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o444).open(&p) {
             Ok(_) => {
