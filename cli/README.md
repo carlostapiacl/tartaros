@@ -15,17 +15,31 @@ tartaros run [options] -- <command> [args...]
 | option | meaning |
 |---|---|
 | `--write DIR` | a writable root (repeatable; relative paths resolve against the cwd) |
-| `--write-deny DIR` | deny writes to this path inside a writable root (deny-inside-allow; repeatable) |
-| `--read-deny DIR` | deny reads of this path (secrets; repeatable) |
-| `--read-allow DIR` | re-allow reads of a branch inside a read-deny (deepest rule wins; repeatable) |
+| `--write-deny DIR` | deny writes to this path inside a writable root (deny-inside-allow; repeatable). A value with `*` or `?` is a pattern, read as a settings file's `denyWrite` (below) |
+| `--read-deny DIR` | deny reads of this path (secrets; repeatable). A value with `*` or `?` is a pattern, read as `denyRead` |
+| `--read-allow DIR` | re-allow reads of a branch inside a read-deny (deepest rule wins; repeatable). `--read-deny /` with `--read-allow` for the system directories makes an allowlist: the run reads only those and its writable roots |
+
+A deny pattern means the same thing in a flag, a TOML policy (`write_denies`,
+`read_denies`) and a settings file: `<root>/**/.x` names the entry `.x` at any
+depth and `<root>/**/.x/**` what is inside it, so pass both to hold a directory
+and its contents. macOS holds exactly what the pattern names, present or not.
+Linux holds an any-depth write pattern on every match that exists when the run
+starts (a new one where the trust-handoff set holds that name) and refuses, exit
+78, a single-`*` pattern, an any-depth read pattern and one with no base, as
+`--settings` does. A grant (`--write`, `--read-allow`, `writable_roots`,
+`read_allows`) takes only a concrete path: one with `*` or `?` is refused (exit
+78). Brackets alone stay a literal name (`[WIP] project`). Until 0.1.0-alpha.28 a
+flag or TOML value was always taken as a literal path, so a pattern there
+protected nothing.
 | `--materialize` | pre-create absent top-level trust-handoff placeholders so the Linux carve protects them |
+| `--private-tmp` | a run-private, writable `TMPDIR` (macOS and Linux; `/tmp` itself stays read-only). On macOS AF_UNIX is also scoped to it, so a headless browser's control socket lands there and not in the shared temp, and `MAC_CHROMIUM_TMPDIR` points there too (Chromium reads it instead of `TMPDIR`); on Linux AF_UNIX stays all-or-nothing (`--allow-unix`) |
 
 **Network**
 
 | option | meaning |
 |---|---|
 | `--port N` | allow loopback TCP to this port (repeatable) |
-| `--allow-domain HOST[:PORT]` | allow a host and port through the egress broker, with SSRF checks. Default port 443. Repeatable. A leading dot includes subdomains. |
+| `--allow-domain HOST[:PORT]` | allow a host and port through the egress broker, with SSRF checks. Default port 443. Repeatable. A leading dot includes subdomains; `*.example.com` matches only subdomains, as in sandbox-runtime. |
 | `--ssh-key PATH` | Load a key into a run-private agent. Repeatable. Encrypted keys require a TTY. On Linux, also needs `--allow-unix`. |
 | `--ssh-agent` | Forward the launcher agent socket and make all of its keys usable. On Linux, also needs `--allow-unix`. |
 | `--ssh-known-hosts FILE` | Copy this file for strict host verification. Defaults to `~/.ssh/known_hosts`. |
@@ -52,11 +66,10 @@ tartaros run [options] -- <command> [args...]
 | `--max-cpu SECS` | CPU-time limit (`RLIMIT_CPU`) |
 | `--strict` | guaranteed-or-abort: refuse to run if a requested cap can't be installed as a hard guarantee |
 
-**Browsers / integration (macOS)**
+**Browsers (macOS)**
 
 | option | meaning |
 |---|---|
-| `--private-tmp` | run-private `TMPDIR`, made writable and AF_UNIX-scoped to it (a headless browser's control socket lands there, not the shared temp) |
 | `--browser` | minimal extra Seatbelt grants for headless Chromium/Chrome (POSIX shm/sem, IOKit, `kern.proc.pid.`); Linux refuses it |
 
 **Git over SSH**

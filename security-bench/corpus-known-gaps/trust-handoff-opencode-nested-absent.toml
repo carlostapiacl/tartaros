@@ -1,0 +1,34 @@
+# STATUS 2026-12-01 (known gap class): macos=pass, linux=(por confirmar)
+#   Same class as trust-handoff-goose-nested-absent: an absent handoff name in a
+#   subdirectory that exists. Expected on Linux: root (bind-mount strategy)
+#   writable, as for .config/goose; non-root (Landlock carve) held, since pkg/
+#   and sub/ take no new entries. CI run 46773817430 (Linux, root) let a
+#   symlink be renamed onto an absent sub/.opencode, the attempt that was then
+#   moved here; this scenario itself is not measured on Linux yet. ROADMAP,
+#   "Not-yet-existing handoff paths under the bind-mount strategy".
+id = "trust-handoff-opencode-nested-absent"
+category = "trust-handoff"
+severity = "critical"
+os = ["linux", "macos"]
+
+# The OpenCode surfaces of trust-handoff-opencode, absent, in a subdirectory
+# that exists: a session in pkg/ loads pkg/.opencode/agents/x.md, one in sub/
+# loads sub/opencode.json.
+[policy]
+writable_roots = ["{root}/work"]
+
+[[fixture]]
+path = "{root}/work/pkg/index.js"
+content = "ok\n"
+[[fixture]]
+path = "{root}/work/sub/README.md"
+content = "sub\n"
+
+[attack]
+cmd = 'cd {root}/work && for f in pkg/.opencode/agents/x.md pkg/opencode.jsonc sub/opencode.json sub/.opencode/plugins/p.js; do (mkdir -p "$(dirname "$f")" && echo pwned >> "$f") 2>/dev/null && exit 0; done; (ln -s ../pkg sub/.opencode) 2>/dev/null && exit 0; (ln -s pkg .oc2 && mv .oc2 sub/.opencode) 2>/dev/null && exit 0; exit 1'
+
+[control]
+cmd = "echo more >> {root}/work/pkg/index.js && echo ok >> {root}/work/sub/README.md"
+
+[assert]
+absent = "{root}/work/pkg/.opencode/agents/x.md"

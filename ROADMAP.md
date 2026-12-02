@@ -78,10 +78,10 @@ backend, learn mode, and Linux hosts without user namespaces where
       to the restricted token today.
 - [ ] **Not-yet-existing handoff paths under the bind-mount strategy (Linux):
       what's left.** Absent top-level handoff paths are held by a placeholder
-      (alpha.7, alpha.18, alpha.21). Still open: an absent handoff name nested below
-      the root (a new `sub/.gitmodules`, `.claude/skills/` when only `.claude/`
-      exists, `.config/goose/` when only `.config/` does, `.agents/` in a nested
-      project) and a repository the agent creates during the run.
+      (alpha.7, alpha.18, alpha.21); a name nested below the root and a repository
+      the agent creates during the run by the trust-handoff guard (next release,
+      Linux 5.9+, `--allow-nested-handoff` turns it off). Still open: kernels older
+      than 5.9, and making the guard cheaper (about 60 µs per name made).
 - [ ] **Create-at-root on hosts with no user namespaces at all.** Where
       AppArmor is what restricts them, `tartaros setup apparmor` (0.1.0-alpha.25). A
       minimal packaged helper for the rest (`unprivileged_userns_clone=0`,
@@ -89,6 +89,14 @@ backend, learn mode, and Linux hosts without user namespaces where
 - [ ] **More trust-handoff paths.** Shell rc files, editor task files
       (`.vscode/tasks.json`), virtualenv interpreters, `git` fsmonitor, and CI
       configuration beyond `.github/workflows`.
+- [ ] **Landlock ABI probe.** *The most the kernel can give, not a fixed v5.*
+      Request the highest ABI the kernel offers. On v6 and later, scope signals
+      and abstract unix sockets, so a host without user namespaces still keeps
+      the agent from signalling the user's other processes; on v2–v3,
+      `Refer`/`Truncate` hardening.
+- [ ] **Copy-on-write writable roots.** *Review what the agent wrote before it
+      lands.* Writes go to a layer of their own and are committed or discarded
+      when the run ends; `--snapshot` stays for undoing after the fact.
 - [ ] **Strict teardown on macOS.** Reap daemons that leave the process group
       (`setsid`) the way `cgroup.kill` does on Linux.
 
@@ -96,9 +104,10 @@ backend, learn mode, and Linux hosts without user namespaces where
 
 - [ ] **Policy as capabilities, not paths.** Evolve `Policy` from paths toward
       named capabilities (a repo, a registry, an API) that compile per backend.
-- [ ] **Landlock ABI probe** (best of V1–V6) instead of a fixed ABI, with
-      `Refer`/`Truncate` hardening where the kernel offers it.
-- [ ] **More cross-sandbox comparisons.** OpenShell, and the sandbox-runtime
+- [ ] **Command rules.** Optional prefix rules (`git push`, `rm -rf`) as a
+      guardrail on top of the policy, stated as such: they narrow what a trusted
+      agent does by mistake, they are not a boundary.
+- [ ] **More cross-sandbox comparisons.** OpenShell, Fence, Sandlock, and the sandbox-runtime
       column of `comparison/compare.sh` running in CI.
 
 ## Shipped

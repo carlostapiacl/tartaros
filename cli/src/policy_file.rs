@@ -75,6 +75,10 @@ pub(crate) struct PolicyFile {
     /// Unset keeps the default (protected); `false` is the dotfiles-repo opt-out.
     #[serde(default)]
     pub(crate) protect_home_handoff: Option<bool>,
+    /// Unset keeps the default (protected); `false` turns the Linux guard off.
+    /// See --allow-nested-handoff.
+    #[serde(default)]
+    pub(crate) protect_nested_handoff: Option<bool>,
     #[serde(default)]
     pub(crate) isolate_process_info: bool,
     #[serde(default)]

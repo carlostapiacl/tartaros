@@ -29,6 +29,8 @@ mod seccomp;
 #[cfg(target_os = "linux")]
 mod metanotify;
 #[cfg(target_os = "linux")]
+mod handoffguard;
+#[cfg(target_os = "linux")]
 mod namespace;
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -529,6 +531,21 @@ pub fn absent_handoff_held(policy: &Policy, p: &std::path::Path) -> bool {
     policy.materialize_absent_handoff && policy.handoff_placeholders().iter().any(|h| resolve_best_effort(h) == p)
 }
 
+/// Does the trust-handoff guard refuse making `path` (`tartaros why`)? A
+/// handoff name at any depth under a writable root, present or not, when the
+/// guard is on for this run.
+#[cfg(target_os = "linux")]
+pub fn handoff_guard_denies(policy: &Policy, path: &std::path::Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    if !handoff_guard_on(policy) {
+        return None;
+    }
+    let real = tartaros_core::resolve_best_effort(path);
+    tartaros_core::HandoffMatcher::new(policy)
+        .protected(real.as_os_str().as_bytes())
+        .then(|| format!("trust-handoff: {} is a handoff name, refused at any depth by the guard", real.display()))
+}
+
 /// A write the policy allows that this run's carve still denies, and why: the
 /// carve grants a withheld directory's existing children only, so a new entry
 /// in it is denied (`tartaros why` asks this after `Policy::why`). None when the
@@ -732,6 +749,12 @@ fn create_placeholders(policy: &Policy, absent_denies: &[PathBuf]) -> Result<(Pl
     for d in absent_denies {
         if std::fs::symlink_metadata(d).is_ok() {
             appeared.push(d.clone());
+            continue;
+        }
+        // Below a placeholder this loop already planted (`.goose` before
+        // `.goose/agents`): that read-only file already holds it, since nothing
+        // can be created under a file, and planting again would fail on it.
+        if made.0.iter().any(|m| d.starts_with(m)) {
             continue;
         }
         let p = first_missing(d);
@@ -1057,10 +1080,10 @@ fn confined_command(
     // inside a user namespace. If the host forbids unprivileged user namespaces
     // (hardened Ubuntu/Debian/Arch, or a container without CAP_SYS_ADMIN) we REFUSE
     // rather than run without the isolation the caller asked for — never a silent
-    // downgrade. Root never hits this. (The bind-mount strategy degrades to the
+    // downgrade. Root with CAP_SYS_ADMIN never hits this. (The bind-mount strategy degrades to the
     // Landlock carve in the same case, by design — option B — so it is not refused.)
     if (policy.isolate_pids || policy.isolate_network)
-        && unsafe { libc::geteuid() } != 0
+        && !namespace::privileged()
         && !namespace::mount_ns_capable()
     {
         return Err(err(format!(
@@ -1117,9 +1140,9 @@ fn confined_command(
     }
 
     // Request up to ABI v5 (TCP port rules arrived in v4, kernel 6.7); BestEffort
-    // degrades on older kernels. NOTE: on a kernel without Landlock network
-    // support, network rules are silently dropped — net confinement needs
-    // kernel >= 6.7. Filesystem confinement still applies.
+    // degrades on older kernels. A run that asks for network confinement on a
+    // kernel without Landlock network rules is refused below
+    // (`landlock_net_supported`), not run with the network open.
     let abi = ABI::V5;
     let read_only = AccessFs::from_read(abi);
     let all = AccessFs::from_all(abi);
@@ -1322,12 +1345,32 @@ fn confined_command(
     // Without a mount namespace nothing outside the roots is read-only, and
     // Landlock does not mediate chmod/chown/utimes/xattrs: the supervisor does
     // (metanotify.rs), against the same write grants Landlock gets.
-    let meta = if ns_capable {
+    // The trust-handoff guard (handoffguard.rs): every name the agent makes
+    // under a writable root is checked against the handoff patterns, which
+    // Landlock cannot express for a name that did not exist at launch. Its
+    // executors carry a descriptor on this run's ruleset.
+    if policy.trust_handoff_on() && policy.protect_nested_handoff && !policy.writable_roots.is_empty() {
+        if let Some(why) = handoffguard::host_blocker() {
+            eprintln!("tartaros: trust-handoff names made below the top level of a root are not checked in this run: {why}");
+        }
+    }
+    let guard = if handoff_guard_on(policy) {
+        let ruleset = created
+            .as_ref()
+            .and_then(|r| r.try_clone().ok())
+            .and_then(Option::<std::os::fd::OwnedFd>::from)
+            .ok_or_else(|| err("handoff guard: cannot share the Landlock ruleset".into()))?;
+        Some(handoffguard::Setup { matcher: tartaros_core::HandoffMatcher::new(policy), ruleset })
+    } else {
+        None
+    };
+    let guarded = guard.is_some();
+    let meta = if ns_capable && !guarded {
         None
     } else {
         let ch = metanotify::channel().map_err(|e| err(format!("metadata notifier: {e}")))?;
-        metanotify::serve(ch.parent, write_grants.iter().map(|g| tartaros_core::resolve_best_effort(g)).collect());
-        Some((metanotify::compile(), ch.child))
+        metanotify::serve(ch.parent, write_grants.iter().map(|g| tartaros_core::resolve_best_effort(g)).collect(), guard);
+        Some((metanotify::compile(!ns_capable, guarded), ch.child))
     };
     let seccomp_progs = seccomp::compile_all(deny_unix, harden_syscalls, restrict_net, no_net_grant, meta.is_some())
         .map_err(|e| err(format!("seccomp compile: {e}")))?;
@@ -1378,6 +1421,8 @@ fn confined_command(
         .as_ref()
         .and_then(|n| std::ffi::CString::new(format!("/var/run/netns/{n}")).ok());
     let (userns_uid_map, userns_gid_map) = namespace::uid_gid_maps();
+    // Read in the parent (it parses /proc): the child only branches on it.
+    let privileged = namespace::privileged();
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
     // Scrub the inherited environment to the policy's allowlist (F-13): a secret in
@@ -1387,12 +1432,16 @@ fn confined_command(
         cmd.env_clear();
         cmd.envs(env);
     }
+    let launcher = tartaros_core::tty::launcher_group();
     unsafe {
         cmd.pre_exec(move || {
             // Own process group so the supervisor can signal the whole tree.
             if libc::setpgid(0, 0) != 0 {
                 return Err(std::io::Error::last_os_error());
             }
+            // ...and the terminal's foreground job, so a TUI is not stopped by
+            // SIGTTOU/SIGTTIN and gets SIGWINCH.
+            tartaros_core::tty::take_in_child(launcher);
             // Join the cgroup BEFORE any PID-namespace unshare: inside a new PID
             // namespace getpid() returns the namespaced pid (1), which is not what
             // cgroup.procs expects. Joining here (host pid) and letting the agent
@@ -1429,13 +1478,13 @@ fn confined_command(
             // the bind-mount remounts all succeed unprivileged wherever the host
             // permits it. We enter it ONCE here so --isolate-pids and the bind
             // mounts share the same userns (entering it twice would nest and break
-            // the uid maps). Real root already has CAP_SYS_ADMIN and skips it. The
+            // the uid maps). Real root with CAP_SYS_ADMIN skips it; root without it (a
+            // container's default set) goes through it like any other user. The
             // parent refused up front if isolation was requested on a host that
             // forbids the userns, so reaching here means these steps will work.
             // Must precede the Landlock lockdown (mounting /proc, loopback, and the
             // binds need CAP_SYS_ADMIN and an unrestricted mount tree). Fails closed.
-            let not_root = libc::geteuid() != 0;
-            let need_userns = not_root
+            let need_userns = !privileged
                 && (isolate_pids || isolate_network || !robind_cstrings.is_empty() || private_shm);
             if need_userns {
                 namespace::enter_user_namespace(&userns_uid_map, &userns_gid_map)?;
@@ -1546,6 +1595,17 @@ fn confined_command(
     Ok((cmd, placeholders, mount_targets))
 }
 
+/// Whether this run gets the trust-handoff guard: the handoff set applies,
+/// the policy asks for it (`protect_nested_handoff`), there is a writable root,
+/// and the kernel has `SECCOMP_IOCTL_NOTIF_ADDFD`.
+#[cfg(target_os = "linux")]
+fn handoff_guard_on(policy: &Policy) -> bool {
+    policy.trust_handoff_on()
+        && policy.protect_nested_handoff
+        && !policy.writable_roots.is_empty()
+        && handoffguard::supported()
+}
+
 /// Apply one `setrlimit` (cur=max=limit) when a limit is set. Returns an io error
 /// so a failure aborts the launch (fail closed).
 #[cfg(target_os = "linux")]
@@ -1580,7 +1640,9 @@ fn supervise(
     collectors: &mut [Box<dyn Collector>],
     sink: &mut dyn EffectSink,
 ) -> i32 {
+    let group = child.id() as libc::pid_t;
     let code = supervise_run(child, timeout, cgroup_dir, collectors, sink);
+    tartaros_core::tty::give_back(group);
     tartaros_core::signals::restore();
     code
 }
@@ -1632,6 +1694,7 @@ fn supervise_run(
                 return exit_code_of(status);
             }
             Ok(None) => {
+                tartaros_core::tty::follow_stop(pid);
                 for sig in tartaros_core::signals::take() {
                     kill_group(sig);
                 }
@@ -1697,7 +1760,7 @@ pub fn host_blocks_run(policy: &Policy) -> Option<String> {
         return Some("network confinement requested but Landlock network rules unavailable (needs Linux >= 6.7); run refuses".into());
     }
     if (policy.isolate_pids || policy.isolate_network)
-        && unsafe { libc::geteuid() } != 0
+        && !namespace::privileged()
         && !namespace::mount_ns_capable()
     {
         let which = if policy.isolate_pids { "pids" } else { "net" };
@@ -1797,7 +1860,19 @@ pub fn enforcement_report(policy: &Policy) -> Vec<String> {
     out.push(if ns_capable {
         "outside the writable roots: READ-ONLY mounts (chmod, utimes, xattrs refused too); absent handoff paths blocked by read-only placeholders; read-denied dirs hidden".into()
     } else {
-        "outside the writable roots: Landlock only (chmod, utimes and xattrs are not mediated; absent handoff paths can be created — no namespaces on this host)".into()
+        "outside the writable roots: Landlock only (chmod, utimes and xattrs are not mediated; absent top-level handoff paths can be created unless the guard below is on — no namespaces on this host)".into()
+    });
+    out.push(if handoff_guard_on(policy) {
+        "trust-handoff names made during the run: CHECKED at any depth (seccomp-notify guard; the macOS patterns)".into()
+    } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() && !policy.protect_nested_handoff {
+        "trust-handoff names made during the run: NOT CHECKED below the top level (--allow-nested-handoff)".into()
+    } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() {
+        format!(
+            "trust-handoff names made during the run: NOT CHECKED below the top level ({})",
+            handoffguard::host_blocker().unwrap_or("the guard is unavailable")
+        )
+    } else {
+        "trust-handoff names made during the run: not checked".into()
     });
     out.push(if ns_capable {
         "/dev/shm: PRIVATE (fresh tmpfs in the run's mount namespace)".into()

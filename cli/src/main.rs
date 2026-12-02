@@ -9,7 +9,8 @@
 //!   --write DIR            a writable root (repeatable)
 //!   --read-deny DIR        deny reads of this path (repeatable; secrets)
 //!   --read-allow DIR       re-allow reading this path inside a read-deny (repeatable)
-//!   --write-deny DIR       deny writes to this path inside a writable root (repeatable)
+//!   --write-deny DIR       deny writes to this path inside a writable root (repeatable);
+//!                          with * or ? a pattern, as a settings denyWrite
 //!   --port N               allow connecting to this loopback TCP port (repeatable; never listening)
 //!   --listen N             allow listening on this TCP port, and connecting to it (repeatable;
 //!                          opt-in: an inbound channel, see docs/limits.md)
@@ -26,6 +27,7 @@
 //!   --strict               a requested guarantee that cannot be installed aborts the run
 //!   --materialize          pre-create absent trust-handoff placeholders (Linux)
 //!   --allow-home-handoff   allow writing shell rc / .gitconfig / .ripgreprc (denied by default)
+//!   --allow-nested-handoff Linux: do not check handoff names made below the top level during the run
 //!   --handoff-exempt DIR   no trust-handoff protection inside DIR, a dependency tree (repeatable)
 //!   --allow-handoff NAME   do not protect this one trust-handoff name, e.g. .goose (repeatable)
 //!   --handoff-scratch DIR  DIR is a writable root thrown away after the run: no trust-handoff protection in it
@@ -175,6 +177,9 @@ POLICY:
   --read-deny DIR        deny reads of this path, e.g. a secret dir (repeatable)
   --read-allow DIR       re-allow reading this path inside a read-deny (repeatable)
   --write-deny DIR       deny writes to this path inside a writable root (repeatable)
+                         --write-deny and --read-deny take a pattern with * or ?
+                         as --settings does (exit 78 where it can't be held);
+                         --write and --read-allow refuse one (exit 78)
   --port N               allow connecting to this loopback TCP port (repeatable;
                          never listening on it)
   --listen N             allow listening on this TCP port, and connecting to it
@@ -203,6 +208,11 @@ HARDENING (Linux; the hostile/multi-tenant profiles set these):
   --materialize          pre-create absent trust-handoff placeholders
   --allow-home-handoff   let the agent write shell rc / .gitconfig / .ripgreprc in its
                          roots (denied by default; for dotfiles repos)
+  --allow-nested-handoff Linux: do not check the trust-handoff names the agent makes
+                         during the run below the top level of a root (checked by
+                         default, ~60 us per file, dir or rename made). For builds
+                         that make many thousands of files. Said at start and in
+                         explain
   --allow-request SPEC   'METHODS host[/path]' (METHODS: GET,POST… or *): the requests the
                          agent may send to an allowed domain. Its TLS is terminated with
                          the run's CA and any other request is refused (403). Repeatable
@@ -315,6 +325,9 @@ fn cmd_run(rest: &[String]) -> ! {
     for e in &p.handoff_scratch {
         eprintln!("tartaros: trust-handoff not protected inside {} (--handoff-scratch, discarded after the run)", e.display());
     }
+    if cfg!(target_os = "linux") && !p.protect_nested_handoff && !p.writable_roots.is_empty() {
+        eprintln!("tartaros: trust-handoff names made below the top level of a root are not checked in this run (--allow-nested-handoff)");
+    }
     // Print the profile's honest caveat before running — a tier must never
     // silently overclaim (esp. multi-tenant on a shared kernel).
     if let Some(pr) = profile {
@@ -390,6 +403,14 @@ fn setup_private_tmp(p: &mut Policy) -> Option<std::path::PathBuf> {
     // The child (and any tool that reads os.tmpdir()/TMPDIR) publishes here.
     for k in ["TMPDIR", "TMP", "TEMP"] {
         std::env::set_var(k, &dir);
+    }
+    // Chromium on macOS ignores TMPDIR (the system sets it) and reads its own
+    // variable; without it Chrome puts its ProcessSingleton socket in the user's
+    // shared temp (`getconf DARWIN_USER_TEMP_DIR`), where AF_UNIX is not allowed.
+    if cfg!(target_os = "macos") {
+        if let Some(d) = dir.to_str() {
+            p.env_set.push(("MAC_CHROMIUM_TMPDIR".into(), d.into()));
+        }
     }
     p.writable_roots.push(dir.clone());
     p.unix_socket_subpaths.push(dir.clone());
@@ -677,13 +698,37 @@ fn parse_num_or_exit<T: std::str::FromStr>(v: &str, flag: &str) -> T {
     })
 }
 
+/// A deny from a flag or a policy file. A concrete path is denied as it always
+/// was (brackets included: `[WIP] project` is a folder's name); a value with `*`
+/// or `?` is a pattern and goes through the one function `--settings` uses, so
+/// `--write-deny '<root>/**/.opencode'` holds what it names on macOS and is held
+/// or refused (exit 78) on Linux exactly as a settings `denyWrite` is. Until
+/// 0.1.0-alpha.28 it was taken as a literal path that never exists, in silence.
+fn deny_path(p: &mut Policy, value: &str, write: bool, origin: &str, verbose: bool) {
+    if is_path_pattern(value) {
+        apply_deny(p, value, write, !write, origin, verbose);
+    } else if write {
+        p.fs_rules.push(FsRule { path: PathBuf::from(expand_path(value)), access: Access::Deny, even_if_absent: true });
+    } else {
+        p.read_denies.push(PathBuf::from(expand_path(value)));
+    }
+}
+
+/// A grant from a flag or a policy file: a concrete path, never a pattern.
+fn allow_path(origin: &str, value: &str) -> PathBuf {
+    if is_path_pattern(value) {
+        refuse_allow_pattern(origin, value);
+    }
+    PathBuf::from(expand_path(value))
+}
+
 /// Build the Policy from --config (if any) + --profile + flags. Returns the
 /// policy, the optional --log (path and format), and the selected profile (for its caveat).
 fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Option<Profile>) {
     // Shell rc files, .gitconfig and .ripgreprc in a writable root are protected
     // by default, as sandbox-runtime does: a trusted shell or git later runs what
     // the agent planted there. --allow-home-handoff is the dotfiles-repo opt-out.
-    let mut p = Policy { network: Some(Network::Denied), protect_home_handoff: true, ..Default::default() };
+    let mut p = Policy { network: Some(Network::Denied), protect_home_handoff: true, protect_nested_handoff: true, ..Default::default() };
     // AF_UNIX is denied by default on Linux, as Seatbelt denies it on macOS:
     // Landlock cannot scope a unix socket by path, and a reachable daemon socket
     // is a way out (the session bus starts an unconfined `systemd-run --user`,
@@ -701,10 +746,16 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
         let text = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read {path}: {e}"); exit(2); });
         let pf: PolicyFile = toml::from_str(&text).unwrap_or_else(|e| { eprintln!("parse {path}: {e}"); exit(2); });
         p.role = pf.role;
-        p.writable_roots = pf.writable_roots.iter().map(|s| PathBuf::from(expand_path(s))).collect();
-        p.read_denies = pf.read_denies.iter().map(|s| PathBuf::from(expand_path(s))).collect();
-        p.read_allows = pf.read_allows.iter().map(|s| PathBuf::from(expand_path(s))).collect();
-        p.fs_rules.extend(pf.write_denies.iter().map(|s| FsRule { path: PathBuf::from(expand_path(s)), access: Access::Deny, even_if_absent: true }));
+        // A value with `*` or `?` is a pattern, read as `--settings` reads one
+        // (apply_deny); a grant takes only a concrete path.
+        p.writable_roots = pf.writable_roots.iter().map(|s| allow_path("--config writable_roots", s)).collect();
+        p.read_allows = pf.read_allows.iter().map(|s| allow_path("--config read_allows", s)).collect();
+        for s in &pf.read_denies {
+            deny_path(&mut p, s, false, "--config read_denies", verbose);
+        }
+        for s in &pf.write_denies {
+            deny_path(&mut p, s, true, "--config write_denies", verbose);
+        }
         p.local_ports = pf.local_ports;
         p.allow_domains = pf.allow_domains;
         p.ssh_keys = pf.ssh_keys.iter().map(|s| PathBuf::from(expand_path(s))).collect();
@@ -730,6 +781,9 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
         if let Some(on) = pf.protect_home_handoff {
             p.protect_home_handoff = on;
         }
+        if let Some(on) = pf.protect_nested_handoff {
+            p.protect_nested_handoff = on;
+        }
         p.isolate_process_info = pf.isolate_process_info;
         if let Some(b) = pf.broker {
             let _ = BROKER.set(b);
@@ -749,6 +803,11 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     // --settings: apply a sandbox-runtime settings file through the generic
     // policy, strictly (guaranteed-or-refuse). It is just an adapter over the same
     // flags; the capabilities live in the sandbox, not in this shortcut.
+    // Whether strict was asked for (a config file's `strict`, `--strict` or a strict
+    // profile), as opposed to set by --settings alone: only an asked-for strict
+    // refuses domain egress it cannot scope (NET-01), so an srt settings file keeps
+    // working on non-root Linux, with the warning, as before.
+    let strict_asked = p.strict || opts.iter().any(|a| a == "--strict");
     if let Some(i) = opts.iter().position(|a| a == "--settings") {
         let path = opts.get(i + 1).unwrap_or_else(|| { eprintln!("--settings needs a path"); exit(2); });
         apply_settings_file(&mut p, path, verbose);
@@ -765,6 +824,10 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     // Apply the profile baseline BEFORE flags, so explicit flags can still extend
     // it. Profiles only tighten; they never grant.
     let mut profile_secrets: Vec<PathBuf> = Vec::new();
+    brokers::EGRESS_STRICT.store(
+        strict_asked || matches!(profile, Some(Profile::HostileCode | Profile::MultiTenant)),
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if let Some(pr) = profile {
         pr.apply(&mut p);
         // Every profile makes the usual credential locations unreadable.
@@ -788,10 +851,10 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
             "--settings" => { let _ = val(); } // handled above
             "--profile" => { let _ = val(); } // handled in the pre-scan above
             "--role" => p.role = val(),
-            "--write" => p.writable_roots.push(PathBuf::from(expand_path(&val()))),
-            "--read-deny" => p.read_denies.push(PathBuf::from(expand_path(&val()))),
-            "--read-allow" => p.read_allows.push(PathBuf::from(expand_path(&val()))),
-            "--write-deny" => p.fs_rules.push(FsRule { path: PathBuf::from(expand_path(&val())), access: Access::Deny, even_if_absent: true }),
+            "--write" => p.writable_roots.push(allow_path("--write", &val())),
+            "--read-deny" => deny_path(&mut p, &val(), false, "--read-deny", verbose),
+            "--read-allow" => p.read_allows.push(allow_path("--read-allow", &val())),
+            "--write-deny" => deny_path(&mut p, &val(), true, "--write-deny", verbose),
             "--port" => p.local_ports.push(val().parse().unwrap_or_else(|_| { eprintln!("bad --port"); exit(2); })),
             "--listen" => match val().as_str() {
                 "any" => p.listen_any = true,
@@ -811,6 +874,7 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
             "--materialize" => p.materialize_absent_handoff = true,
             "--protect-home-handoff" => p.protect_home_handoff = true, // the default since 0.1.0-alpha.7
             "--allow-home-handoff" => p.protect_home_handoff = false,
+            "--allow-nested-handoff" => p.protect_nested_handoff = false,
             "--private-tmp" => p.private_tmp = true,
             "--browser" => p.browser = true,
             "--mach-lookup-only" => p.mach_lookup_only = true,

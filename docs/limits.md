@@ -30,14 +30,25 @@ than you asked for.
   it: the agent's `git status` lists only what it wrote and `git add .` commits
   only that (until 0.1.0-alpha.24 they were empty files, which git listed and
   committed). The agent does see them with `ls -a`, and reading one fails with
-  "Is a directory". Two gaps remain on Linux: an absent handoff name in a **nested**
-  directory (`sub/.bashrc`, macOS covers it by pattern), and a repository the agent
-  **creates during the run** (its hooks are new; no sandbox measured protects
-  that). Without namespaces Linux falls back to the carve and opt-in
+  "Is a directory". An absent handoff name in a **nested** directory
+  (`sub/.bashrc`, `pkg/.opencode`) and the git internals of a repository the
+  agent **creates during the run** are held by the trust-handoff guard (Linux ≥ 5.9,
+  next release): a seccomp user-notification filter sends every syscall that
+  makes a name to the supervisor, which refuses one that matches the handoff set
+  at any depth, the same patterns macOS writes as regexes, and performs every
+  other itself on a thread carrying the run's Landlock ruleset. As on macOS,
+  `git init` or `git clone` inside a writable root then fails at `.git/config`:
+  use `--handoff-scratch` for a throwaway root. The guard costs about 60 µs per
+  file, directory or rename made, and nothing measurable on reads; a build that
+  makes many thousands of files can turn it off with `--allow-nested-handoff`
+  (`protect_nested_handoff = false`), which leaves the nested absent names open
+  and keeps everything else. Without namespaces Linux falls back to the carve and opt-in
   `--materialize`; a repository's missing `.git/hooks` or `.git/config` is held
   there too since 0.1.0-alpha.18 (an empty `hooks` directory and an empty
   read-only `config` are put in place before the carve and removed after the run). The home-handoff surface (shell rc, `.gitconfig`,
-  `.ripgreprc`) is protected **by default** since 0.1.0-alpha.7, as
+  `.ripgreprc`, and, next release, what the session starts by itself at login:
+  `.config/systemd/user`, `.local/share/systemd/user`, `.config/autostart`,
+  `.config/environment.d`, `Library/LaunchAgents`) is protected **by default** since 0.1.0-alpha.7, as
   sandbox-runtime does; `--allow-home-handoff` lifts it for a dotfiles repo.
 - **An any-depth `denyWrite` in a settings file (`<root>/**/.claude/**`).** macOS
   compiles the pattern to a Seatbelt regex and holds exactly what it names, present
@@ -51,6 +62,15 @@ than you asked for.
   the working directory and a symlinked prefix is resolved, on both. A class of
   more than one character (`secret[12].txt`) is refused on both: no engine here
   matches it.
+- **Patterns in flags and TOML policies.** Since the release after
+  0.1.0-alpha.28, a `--write-deny`/`--read-deny` value or a `write_denies`/
+  `read_denies` entry with `*` or `?` is a pattern, read exactly as the
+  settings-file `denyWrite`/`denyRead` above (held, or refused with exit 78);
+  before, it was taken as a literal path that never exists and protected nothing,
+  with no warning. A grant with `*` or `?` (`--write`, `--read-allow`,
+  `writable_roots`, `read_allows`) is refused. Brackets alone are a literal name,
+  so a pattern cannot name a folder like `[WIP]`; a literal name with `*` or `?`
+  can no longer be given to these flags.
 - **A linked worktree made during the run (Linux).** Its `config.worktree` and
   `commondir` are held on macOS by pattern; on Linux only for worktrees that exist
   when the run starts, like a repository the agent creates during the run.
@@ -121,7 +141,8 @@ than you asked for.
   socket there stops resolving), and, when the policy grants no network at all, an
   empty network namespace (abstract unix sockets are per network namespace). These
   require CAP_SYS_ADMIN; a non-root user gets it by entering a user namespace first
-  (as bubblewrap does). Where a host forbids
+  (as bubblewrap does), and so, next release, does a root without it (a container's
+  default capability set), whose capabilities are dropped before exec as always. Where a host forbids
   unprivileged user namespaces (hardened Ubuntu with
   `apparmor_restrict_unprivileged_userns=1`, Debian/Arch with
   `unprivileged_userns_clone=0`, or a container without CAP_SYS_ADMIN) the two
@@ -194,7 +215,9 @@ than you asked for.
   **macOS** the Seatbelt profile filters egress by remote address, so the gap never
   applied. On **non-root Linux**, where that namespace can't be created,
   `--allow-domain` falls back to the port grant with a loud warning. That is
-  scoped egress for a trusted agent, not containment of hostile code. The broker is
+  scoped egress for a trusted agent, not containment of hostile code, so under
+  `--strict` (and the profiles that set it, such as `hostile-code`) the run refuses
+  instead, with exit 1. `explain` says which of the three applies. The broker is
   a host:port capability: a TCP tunnel with TLS end to end, so it does not inspect
   SNI or certificates.
 
@@ -226,15 +249,24 @@ than you asked for.
   read back what it writes there), so a secret created later inside the
   workspace is not covered.
 
-- **Absent *nested* handoff paths under the bind-mount strategy (Linux root).**
-  When the whole workspace is granted writable and existing handoff paths are
-  pinned read-only (the root/container strategy), a handoff path **nested below the
-  root that does not exist yet** — e.g. a new `sub/.gitmodules`, or
-  `.claude/skills/` when only `.claude/` exists — can still be created, because
-  there is nothing to bind read-only. Existing nested handoff paths and all
-  top-level ones are protected. macOS (regex) covers the absent case; closing it on
-  Linux (carve the absent handoff's existing ancestor even under bind mounts) is on
-  the roadmap. `explain` states the active strategy.
+- **Absent *nested* handoff paths on a kernel older than 5.9, in a container that
+  refuses `unshare(CLONE_FS)`, or with `--allow-nested-handoff`.** The trust-handoff
+  guard needs `SECCOMP_IOCTL_NOTIF_ADDFD`, and its executor threads take their own
+  fs context for the agent's umask, which Docker's default seccomp profile refuses
+  (run the container with a profile that allows `unshare`, or
+  `--security-opt seccomp=unconfined`). On such a host, or with the guard turned off, a
+  handoff path **nested below the root that does not exist yet** (a new
+  `sub/.gitmodules`, or `.claude/skills/` when only `.claude/` exists) can still
+  be created: there is nothing to bind read-only or carve. Existing nested
+  handoff paths and all top-level ones are protected. `explain` says whether the
+  guard is on. What the guard does not see: a unix socket bound at a handoff name
+  (a socket cannot hold a config), and `openat2`, which it answers ENOSYS so
+  callers fall back to `openat`. A file it creates is owned by the supervisor's
+  user, the same as the agent's unless the agent changed its fsuid. The call is
+  made under the run's Landlock ruleset, not a narrower one a process inside the
+  run applied to itself: such a process (a sandbox the agent starts, a nested
+  `tartaros run`, whose own notifier the kernel refuses while the outer one is
+  there) is held to the run's policy for the names it makes, not to its own.
 
 - **Relocating a protected path by moving its ancestor — partly open.** On macOS
   a read-denied secret inside a writable root cannot be relocated out of its deny

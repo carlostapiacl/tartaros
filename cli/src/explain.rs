@@ -85,6 +85,11 @@ pub(crate) fn cmd_why(opts: &[String]) -> ! {
         Some(carve) => (false, carve),
         None => (allowed, why),
     };
+    #[cfg(target_os = "linux")]
+    let (allowed, why) = match (allowed && write).then(|| tartaros_linux::handoff_guard_denies(&p, &path)).flatten() {
+        Some(guard) => (false, guard),
+        None => (allowed, why),
+    };
     println!("{} {}: {} ({why})", if write { "write" } else { "read" }, path.display(), if allowed { "allowed" } else { "denied" });
     exit(if allowed { 0 } else { 1 });
 }
@@ -154,6 +159,7 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
             "allowed": p.handoff_allow,
             "git": tartaros_core::HANDOFF_GIT_NAMES,
             "home": if p.protect_home_handoff { tartaros_core::HANDOFF_HOME_NAMES.to_vec() } else { Vec::new() },
+            "nested_checked": p.protect_nested_handoff,
             "exempt": paths(&p.handoff_exempt),
             "scratch": paths(&p.handoff_scratch),
         },
@@ -196,6 +202,14 @@ pub(crate) fn explain(p: &Policy) {
         let authorities: Vec<_> = crate::egress::permissions(&p.allow_domains)
             .map(|(host, port)| crate::egress::authority(&host, port)).collect();
         println!("egress destinations (via broker with SSRF defense): {}", authorities.join(", "));
+        #[cfg(target_os = "linux")]
+        println!("{}", if crate::egress_ns::available() {
+            "egress scope: a network namespace whose only route is the broker (NET-01 closed)"
+        } else if crate::brokers::egress_strict() {
+            "egress scope: needs the scoped network namespace (root); strict mode: run aborts"
+        } else {
+            "egress scope: a port grant Landlock cannot pin to loopback (NET-01 open: an agent that learns the port can reach an external host on it); run as root or with --strict to refuse"
+        });
         if let Some(m) = MASKED.get() {
             for (name, hosts) in &m.creds {
                 println!(

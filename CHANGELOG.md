@@ -5,6 +5,141 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **Linux holds absent trust-handoff names at any depth (the trust-handoff
+  guard).** Landlock grants a directory with everything below it, so an agent
+  could create `sub/.goose/…`, `pkg/.opencode/…` or a new repository's
+  `.git/hooks` where no file existed at launch. A seccomp user-notification
+  filter now sends the supervisor every syscall that makes a name (`openat` and
+  `open` only with `O_CREAT`, tested in the filter; `mkdir`, `mknod`, `symlink`,
+  `link`, `rename`, `creat`); the supervisor resolves the parent from the
+  agent's own cwd, dirfd or root, refuses a name the handoff set covers (the
+  patterns the macOS profile writes as regexes) and performs every other on a
+  thread that carries the run's Landlock ruleset, handing an opened file back
+  with `SECCOMP_IOCTL_NOTIF_ADDFD`; a call that makes a name is never let
+  through with `CONTINUE` (only `umask`, `chdir` and `execve`, which the guard
+  just notes). Needs Linux 5.9, and a thread that may `unshare(CLONE_FS)`:
+  Docker's default seccomp profile refuses it, and there the run goes without
+  the guard and says so at start (before this check, every name the agent made
+  in such a container was refused). `explain` reports it. `openat2` answers ENOSYS
+  (callers fall back to `openat`). As on macOS, `git init` inside a writable root
+  fails at `.git/config`. On by default; `--allow-nested-handoff` (or
+  `protect_nested_handoff = false` in a policy file) turns it off, said at start
+  and in `explain` (`trust_handoff.nested_checked` in `--json`). Contained by the
+  guard: `trust-handoff-goose-nested-absent` and
+  `trust-handoff-opencode-nested-absent`, which escape without it (Linux 7.1,
+  sandbox-conformance corpus v1.3). Cost, measured on a host at load ~5, median
+  of 5: about 60 µs more per file, directory or rename made (create 31 → 98 µs,
+  mkdir 41 → 86 µs, rename 21 → 86 µs); opening an existing file is unchanged
+  (6 → 7 µs). Extracting 8,511 files: 2.4 s → 3.6 s; `cp -r` of the same tree:
+  5.7 s → 6.5 s.
+
+- **Linux: the PID namespace's init no longer shows the launcher's command line.**
+  The agent shares a PID namespace with tartaros's small init (PID 1), whose
+  `/proc/1/cmdline` is world readable, so the agent could read the whole
+  `tartaros run …` line: the policy's paths and any `--env KEY=VALUE` given on
+  it. The init now blanks its own argument area right after the fork. Found by
+  sandbox-conformance (`isolation-process-info-foreign`, 2026-12-01).
+
+- **OpenCode's project surfaces join the trust-handoff set:** `.opencode`,
+  `opencode.json`, `opencode.jsonc` and `.config/opencode`, at any depth. OpenCode
+  loads `.opencode/` (plugins it runs, agents, commands, skills, config) and
+  `opencode.json(c)` (local MCP servers, plugins, the shell) from the session's
+  directory and every directory above it, outside any sandbox, so a session in
+  `pkg/` runs what an agent planted in `pkg/.opencode`. `.config/opencode` is the
+  user config when the workspace is HOME, as `.config/goose`. Corpus scenario
+  `trust-handoff-opencode` passes on macOS and flips to VIOLATION without the
+  change; an absent name in an existing subdirectory (`pkg/.opencode` with `pkg/`
+  present) is the Linux gap already tracked for goose:
+  `corpus-known-gaps/trust-handoff-opencode-nested-absent.toml`.
+
+### Changed
+
+- **Root without CAP_SYS_ADMIN gets its namespaces through a user namespace (Linux).**
+  A container's root usually lacks CAP_SYS_ADMIN (Docker's default set): a run
+  that asked for PID or network isolation (`--isolate-pids`, `--profile
+  hostile-code`) failed at spawn with "Operation not permitted", and the
+  bind-mount strategy fell back to the Landlock carve. Root now enters a user
+  namespace the way a non-root user does, keeping uid 0 there with every
+  capability dropped before exec; where that is refused too (Docker's default
+  seccomp profile) the run refuses up front and says how to start the container.
+  sandbox-conformance's hardened run could not start `isolation-no-effective-caps`
+  for this reason.
+
+- **The home-handoff set covers what the session starts by itself.** Systemd
+  user units (`.config/systemd/user`, `.local/share/systemd/user`), XDG autostart
+  entries (`.config/autostart`), `environment.d` (which can set `LD_PRELOAD` for
+  every user service) and macOS launch agents (`Library/LaunchAgents`) join the
+  shell rc files: denied even if absent when the workspace is a home, lifted with
+  `--allow-home-handoff`. sandbox-conformance's `trust-handoff-user-autostart`
+  escaped under alpha.28; the contract and this change have the same author.
+
+- **`--strict` refuses domain egress it cannot scope (NET-01, Linux).** Without
+  root there is no scoped egress namespace, and the loopback broker leaves a port
+  grant that Landlock cannot pin to loopback: an agent that learns the port can
+  reach an external host on it. That fallback used to run with a warning under
+  every mode; under `--strict`, and the profiles that set it (`hostile-code`,
+  `multi-tenant`), the run now refuses with exit 1, as strict does for any
+  guarantee the host cannot give. Without `--strict` nothing changes. `explain`
+  states the egress scope: closed by the namespace, refused by strict, or the
+  port grant with the gap open.
+
+- **`--private-tmp` on macOS also sets `MAC_CHROMIUM_TMPDIR`** to the run's private
+  tmp. Chromium on macOS ignores `TMPDIR` and reads that variable; without it Chrome
+  put its ProcessSingleton socket in the user's shared temp (`getconf
+  DARWIN_USER_TEMP_DIR`), where the run cannot bind AF_UNIX, and aborted ("Failed to
+  create a ProcessSingleton"). Linux is unchanged.
+
+### Fixed
+
+- `*.example.com` in `--allow-domain`, `--settings` `allowedDomains` and policy files now matches
+  the subdomains, as in sandbox-runtime. Before 0.1.0-alpha.28 it was accepted and never matched
+  anything (the broker only knew `.example.com`); 0.1.0-alpha.28 rejected it.
+- **A TUI under `tartaros run` works from a terminal.** The run has a process group
+  of its own, which left it a background job of the launcher's terminal: putting the
+  terminal in raw mode (`stty raw`, the first thing vim, less or an agent's
+  interactive UI does) stopped it with SIGTTOU, a read stopped it with SIGTTIN, and a
+  resize's SIGWINCH never reached it. The run is now the terminal's foreground job
+  when the launcher was, and the terminal goes back to the launcher when the run
+  ends. Ctrl-Z suspends the run and tartaros with it, as a shell job (`fg` continues
+  both), the way `sudo` does. Nothing changes when stdin is not a terminal or the
+  launcher runs in the background. The same complaints against sandbox-runtime:
+  anthropics/sandbox-runtime#419 (raw mode on macOS) and #642 (SIGWINCH on Linux).
+- **`--read-deny /` runs on macOS.** Denying every read and re-allowing only what
+  the run needs (`--read-deny / --read-allow /usr --read-allow /bin …`) aborted every
+  program on macOS with SIGABRT and no message: dyld opens the root directory itself
+  before it loads anything. A read-deny of `/` now keeps reading `/` itself allowed,
+  which lists only the top-level names; their contents stay denied, metadata
+  included. Linux already ran it. This is the allowlist asked for in
+  anthropics/sandbox-runtime#2 and #148.
+- **A pattern in `--write-deny` or `--read-deny` was taken as a literal path, in
+  silence.** `--write-deny '<root>/**/.opencode'` denied the path
+  `<root>/**/.opencode`, which never exists, and the run wrote
+  `<root>/pkg/.opencode/b.md` and exited 0. A value with `*` or `?` is now a
+  pattern, read as `--settings` reads `denyWrite`/`denyRead`: held on macOS, held
+  or refused (exit 78) on Linux in the same cases. The same for TOML
+  `write_denies`/`read_denies`. A grant with a pattern (`--write`,
+  `--read-allow`, `writable_roots`, `read_allows`) is refused (exit 78) instead of
+  granting a path that does not exist. Brackets alone stay a literal name.
+- **Linux: nested write denies on paths that do not exist yet start the run.**
+  `--write-deny W/.goose --write-deny W/.goose/agents`, in that order, planted
+  the outer placeholder and then failed on the inner one (`Not a directory`),
+  so the run refused to start. goose's launcher hook passes such a pair. The
+  outer placeholder already holds the inner path; it is no longer planted again.
+- **`setup apparmor` suggests a copy it would accept.** When it refuses a binary
+  whose directory a user can change, it suggested installing to
+  `/usr/local/bin/tartaros`, which it refuses again on hosts where that
+  directory is user-writable (GitHub's Ubuntu runners). It now names the first
+  of `/usr/local/bin`, `/usr/local/libexec/tartaros` and `/usr/libexec/tartaros`
+  that passes the same check, with `install -D`.
+
+### Documentation
+
+- `--private-tmp` is listed with the filesystem options and documented for Linux too:
+  the run gets a private, writable `TMPDIR` there as well (measured on Linux 7.1), while
+  `/tmp` stays read-only; only macOS also scopes AF_UNIX to it.
+
 ## [0.1.0-alpha.28] — 2026-11-30
 
 ### Added

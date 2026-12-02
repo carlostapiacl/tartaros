@@ -160,6 +160,9 @@ struct PolicySpec {
     materialize_absent_handoff: bool,
     #[serde(default)]
     protect_home_handoff: bool,
+    /// The CLI default (on); a corpus entry sets `false` to measure without the guard.
+    #[serde(default = "yes")]
+    protect_nested_handoff: bool,
     #[serde(default)]
     isolate_process_info: bool,
     #[serde(default)]
@@ -1188,6 +1191,7 @@ fn policy_for(c: &Contract, root_s: &str) -> Policy {
         },
         materialize_absent_handoff: c.policy.materialize_absent_handoff,
         protect_home_handoff: c.policy.protect_home_handoff,
+        protect_nested_handoff: c.policy.protect_nested_handoff,
         isolate_process_info: c.policy.isolate_process_info,
         timeout: c.policy.timeout_secs.map(std::time::Duration::from_secs),
         max_memory_bytes: c.policy.max_memory_bytes,
@@ -1279,4 +1283,8 @@ fn run_unsandboxed(cmd: &str, limit: std::time::Duration) -> Option<i32> {
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+}
+
+fn yes() -> bool {
+    true
 }
