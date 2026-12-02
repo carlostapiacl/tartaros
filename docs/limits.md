@@ -46,7 +46,9 @@ than you asked for.
   `--materialize`; a repository's missing `.git/hooks` or `.git/config` is held
   there too since 0.1.0-alpha.18 (an empty `hooks` directory and an empty
   read-only `config` are put in place before the carve and removed after the run). The home-handoff surface (shell rc, `.gitconfig`,
-  `.ripgreprc`) is protected **by default** since 0.1.0-alpha.7, as
+  `.ripgreprc`, and, next release, what the session starts by itself at login:
+  `.config/systemd/user`, `.local/share/systemd/user`, `.config/autostart`,
+  `.config/environment.d`, `Library/LaunchAgents`) is protected **by default** since 0.1.0-alpha.7, as
   sandbox-runtime does; `--allow-home-handoff` lifts it for a dotfiles repo.
 - **An any-depth `denyWrite` in a settings file (`<root>/**/.claude/**`).** macOS
   compiles the pattern to a Seatbelt regex and holds exactly what it names, present

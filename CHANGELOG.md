@@ -56,6 +56,14 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **The home-handoff set covers what the session starts by itself.** Systemd
+  user units (`.config/systemd/user`, `.local/share/systemd/user`), XDG autostart
+  entries (`.config/autostart`), `environment.d` (which can set `LD_PRELOAD` for
+  every user service) and macOS launch agents (`Library/LaunchAgents`) join the
+  shell rc files: denied even if absent when the workspace is a home, lifted with
+  `--allow-home-handoff`. sandbox-conformance's `trust-handoff-user-autostart`
+  escaped under alpha.28; the contract and this change have the same author.
+
 - **`--strict` refuses domain egress it cannot scope (NET-01, Linux).** Without
   root there is no scoped egress namespace, and the loopback broker leaves a port
   grant that Landlock cannot pin to loopback: an agent that learns the port can

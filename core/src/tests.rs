@@ -350,6 +350,17 @@ fn home_handoff_is_opt_in() {
     let denied = |p: &Path| on_rules.iter().any(|r| r.path == *p && r.access == Access::Deny && r.even_if_absent);
     assert!(denied(&bashrc), ".bashrc must be denied under protect_home_handoff");
     assert!(denied(&gitconfig), ".gitconfig must be denied under protect_home_handoff");
+    // What the session starts by itself at the next login, the same way.
+    for name in [".config/systemd/user", ".local/share/systemd/user", ".config/autostart", ".config/environment.d", "Library/LaunchAgents"] {
+        assert!(denied(&root.join(name)), "{name} must be denied under protect_home_handoff");
+        assert!(!off_rules.iter().any(|r| r.path == root.join(name)), "{name} must be writable by default");
+    }
+    let m = HandoffMatcher::new(&on);
+    let real = root.canonicalize().unwrap();
+    let root_b = real.to_str().unwrap();
+    assert!(m.protected(format!("{root_b}/.config/systemd/user/x.service").as_bytes()));
+    assert!(m.protected(format!("{root_b}/.config/autostart/x.desktop").as_bytes()));
+    assert!(!m.protected(format!("{root_b}/.config/other/x").as_bytes()));
     // A non-handoff file stays writable even with the flag on.
     assert!(!on_rules.iter().any(|r| r.path == root.join("src.rs")));
 

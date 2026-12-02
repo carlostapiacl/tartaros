@@ -111,6 +111,11 @@ pub const HANDOFF_DIR_SUFFIXES: &[&str] = &[
 pub const HANDOFF_HOME_NAMES: &[&str] = &[
     ".bashrc", ".bash_profile", ".zshrc", ".zprofile", ".profile",
     ".gitconfig", ".ripgreprc",
+    // What the user's session starts by itself at the next login: systemd user
+    // units, XDG autostart entries, environment.d (which can set LD_PRELOAD for
+    // every user service), and macOS launch agents.
+    ".config/systemd/user", ".local/share/systemd/user", ".config/autostart",
+    ".config/environment.d", "Library/LaunchAgents",
 ];
 
 /// How deep the walk for nested markers goes. A real tree rarely nests repos
