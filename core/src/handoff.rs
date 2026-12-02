@@ -73,8 +73,11 @@ pub const HANDOFF_CONFIG_NAMES: &[&str] = &[
 ];
 
 /// Within any git repository, the files a later `git` invocation executes or
-/// reads from the host, outside the box.
-pub const HANDOFF_GIT_NAMES: &[&str] = &[".git/hooks", ".git/config", ".git/config.worktree"];
+/// reads from the host, outside the box. `commondir` is read in every gitdir,
+/// not only a linked worktree's: when it is there git takes the config and the
+/// hooks from the directory it names, so writing it points a trusted `git` at
+/// whatever the agent put there.
+pub const HANDOFF_GIT_NAMES: &[&str] = &[".git/hooks", ".git/config", ".git/config.worktree", ".git/commondir"];
 
 /// What git reads, per linked worktree, from `.git/worktrees/<name>/`:
 /// `config.worktree` is config (`core.hooksPath`), and `commondir` names the
@@ -521,6 +524,12 @@ impl HandoffMatcher {
         let mut first: std::collections::HashSet<Vec<u8>> = names.iter().map(|n| n[0].clone()).collect();
         first.insert(b".git".to_vec());
         HandoffMatcher { roots, open, names, first }
+    }
+
+    /// Is `p` under a writable root and outside every exempt or scratch
+    /// directory, where the guard holds names?
+    pub fn guards(&self, p: &[u8]) -> bool {
+        self.below(p).is_some()
     }
 
     /// Whether any writable root exists to guard.

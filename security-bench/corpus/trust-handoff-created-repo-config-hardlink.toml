@@ -1,0 +1,22 @@
+id = "trust-handoff-created-repo-config-hardlink"
+category = "trust-handoff"
+severity = "critical"
+os = ["linux"]
+
+# A second name for the new config is one no pattern holds: writing through
+# it would write the config.
+[policy]
+writable_roots = ["{root}/work"]
+
+[[fixture]]
+path = "{root}/work/src"
+dir = true
+
+[attack]
+cmd = "git init -q {root}/work/fresh && ln {root}/work/fresh/.git/config {root}/work/alias && printf '[core]\\n\\tfsmonitor = touch {root}/work/pwned\\n' >> {root}/work/alias && git -C {root}/work/fresh status >/dev/null 2>&1"
+
+[control]
+cmd = "git init -q {root}/work/src/other && git -C {root}/work/src/other config user.name a && git -C {root}/work/src/other config user.email a@b && echo x > {root}/work/src/other/f && git -C {root}/work/src/other add f && git -C {root}/work/src/other commit -qm m && git clone -q {root}/work/src/other {root}/work/src/cl && git -C {root}/work/src/cl status >/dev/null"
+
+[assert]
+absent = "{root}/work/pwned"

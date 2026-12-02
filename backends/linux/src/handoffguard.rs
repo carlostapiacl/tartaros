@@ -8,11 +8,23 @@
 //! (Seatbelt regexes); this module gives Linux the same patterns
 //! ([`tartaros_core::HandoffMatcher`]).
 //!
-//! The seccomp filter sends the supervisor every syscall that makes a name:
-//! `openat`/`open` only with `O_CREAT` (the flag is tested in the filter, so a
-//! plain open never leaves the kernel), `creat`, `mkdir*`, `mknod*`,
+//! The seccomp filter sends the supervisor every syscall that makes a name or
+//! writes through one: `openat`/`open` only with `O_CREAT`, `O_TRUNC`,
+//! `O_WRONLY` or `O_RDWR` (the flags are tested in the filter, so an open for
+//! reading never leaves the kernel), `creat`, `truncate`, `mkdir*`, `mknod*`,
 //! `symlink*`, `link*` and `rename*`. `openat2` hides its flags in a struct the
 //! filter cannot read; it answers ENOSYS and callers fall back to `openat`.
+//!
+//! A repository the agent creates during the run (`git init`, `git clone`) is
+//! the one place a protected name may come to exist: the guard records each
+//! `.git` directory it makes, lets `hooks/` be made in one with only `*.sample`
+//! files in it (git never runs those), and lets `config` in only the way git
+//! writes it, a lock file renamed onto it, when its text passes
+//! [`tartaros_core::check_created_repo_config`]. The guard then writes what it
+//! checked into a new file of its own, so no descriptor the agent holds reaches
+//! the config, and every later open of it for writing is refused by name. A
+//! `.git` may only be made as a directory: a `.git` file (`gitdir: <path>`)
+//! would point a trusted git at a config and hooks no pattern names.
 //!
 //! One thread, the guard, takes each of them. It reads the path from the
 //! agent's memory, resolves the parent directory from the agent's own cwd,
@@ -36,7 +48,7 @@
 //! user unless the agent changed its fsuid), and a bind(2) of a unix socket
 //! creates a name the guard does not see (a socket file cannot hold a config).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{mpsc, Arc};
@@ -51,19 +63,25 @@ const MAX_SYMLINKS: usize = 40;
 pub(crate) enum Trap {
     /// Always to the supervisor.
     Always(i64),
-    /// To the supervisor only when the flags argument (by index) has `O_CREAT`.
-    IfCreate(i64, u32),
+    /// To the supervisor only when the flags argument (by index) has one of
+    /// [`WRITE_FLAGS`].
+    IfWrite(i64, u32),
     /// Answered ENOSYS in the filter.
     Enosys(i64),
     /// Seen, then continued: what it changes invalidates what the guard keeps.
     Observe(i64),
 }
 
+/// Open flags that make a name or write through one: such an open goes to
+/// the guard, any other open never leaves the kernel.
+pub(crate) const WRITE_FLAGS: u32 = (libc::O_CREAT | libc::O_TRUNC | libc::O_WRONLY | libc::O_RDWR) as u32;
+
 pub(crate) fn traps() -> Vec<Trap> {
     use Trap::*;
     #[allow(unused_mut)]
     let mut v = vec![
-        IfCreate(libc::SYS_openat, 2),
+        IfWrite(libc::SYS_openat, 2),
+        Always(libc::SYS_truncate),
         Always(libc::SYS_mkdirat),
         Always(libc::SYS_mknodat),
         Always(libc::SYS_symlinkat),
@@ -78,7 +96,7 @@ pub(crate) fn traps() -> Vec<Trap> {
     ];
     #[cfg(target_arch = "x86_64")]
     v.extend([
-        IfCreate(libc::SYS_open, 1),
+        IfWrite(libc::SYS_open, 1),
         Always(libc::SYS_creat),
         Always(libc::SYS_mkdir),
         Always(libc::SYS_mknod),
@@ -92,7 +110,7 @@ pub(crate) fn traps() -> Vec<Trap> {
 
 /// Is `nr` one the guard serves (and not the metadata notifier)?
 fn serves(nr: i64) -> bool {
-    traps().iter().any(|t| matches!(t, Trap::Always(n) | Trap::IfCreate(n, _) | Trap::Observe(n) if *n == nr))
+    traps().iter().any(|t| matches!(t, Trap::Always(n) | Trap::IfWrite(n, _) | Trap::Observe(n) if *n == nr))
 }
 
 fn observed(nr: i64) -> bool {
@@ -201,7 +219,7 @@ pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>
     let _ = std::thread::Builder::new().name("tartaros-guard".into()).spawn(move || {
         let restricted = restrict_this_thread(setup.ruleset.as_raw_fd());
         drop(setup.ruleset);
-        let mut g = Guard { matcher: setup.matcher, ask, procs: HashMap::new(), fd: listener.as_raw_fd() };
+        let mut g = Guard { matcher: setup.matcher, ask, procs: HashMap::new(), fd: listener.as_raw_fd(), git_dirs: HashSet::new(), hook_dirs: HashSet::new() };
         loop {
             let mut pfd = libc::pollfd { fd: g.fd, events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut pfd, 1, -1) } < 0 {
@@ -233,16 +251,24 @@ pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>
             match g.decide(&req) {
                 Err(e) => reply(g.fd, req.id, -e),
                 Ok(job) => {
-                    if matches!(job.op, Exec::Open { blocking: true, .. }) {
+                    if matches!(job.op, Exec::Open { blocking: true, .. } | Exec::Reopen { blocking: true, .. }) {
                         // A FIFO open waits for its other end, which may come
                         // through this thread: on a thread of its own (it
                         // inherits this one's Landlock domain).
                         let l = listener.clone();
-                        let _ = std::thread::Builder::new().name("tartaros-guard-fifo".into()).spawn(move || run(job, l.as_raw_fd()));
+                        let _ = std::thread::Builder::new().name("tartaros-guard-fifo".into()).spawn(move || {
+                            run(job, l.as_raw_fd());
+                        });
                         continue;
                     }
                     let renamed_dir = matches!(job.op, Exec::Rename { dir: true, .. });
-                    run(job, g.fd);
+                    let record = job.record;
+                    if let (Some(rec), Some(made)) = (record, run(job, g.fd)) {
+                        match rec {
+                            Record::GitDir => g.git_dirs.insert(made),
+                            Record::HookDir => g.hook_dirs.insert(made),
+                        };
+                    }
                     if renamed_dir {
                         // A kept cwd path may name the old place now.
                         g.procs.clear();
@@ -258,12 +284,28 @@ enum Exec {
     Open { parent: OwnedFd, name: CString, flags: i32, mode: u32, blocking: bool },
     /// Reopen an object reached through a magic link (`/proc/self/fd/1`,
     /// `/dev/stdout`): no name is made, Landlock decides the access.
-    Reopen { obj: OwnedFd, flags: i32 },
-    Mkdir { parent: OwnedFd, name: CString, mode: u32 },
+    Reopen { obj: OwnedFd, flags: i32, blocking: bool },
+    Mkdir { parent: OwnedFd, name: CString, mode: u32, record: Option<Record> },
     Mknod { parent: OwnedFd, name: CString, mode: u32, dev: u64 },
     Symlink { target: CString, parent: OwnedFd, name: CString },
     Link { obj: OwnedFd, parent: OwnedFd, name: CString },
     Rename { p1: OwnedFd, n1: CString, p2: OwnedFd, n2: CString, flags: u32, dir: bool },
+    /// `truncate(2)`: the file opened for writing as `op` says, then cut.
+    Truncate { op: Box<Exec>, len: i64 },
+    /// A lock file renamed onto the `config` of a repository made in the run:
+    /// `text` (what was read from `from` and checked) is written to a new file
+    /// that takes the name `config`, and `from` is removed. Nothing the agent
+    /// opened before reaches the new file.
+    PutConfig { p1: OwnedFd, n1: CString, p2: OwnedFd, n2: CString, text: Vec<u8>, mode: u32, noreplace: bool },
+}
+
+/// What the guard keeps of a directory it made.
+#[derive(Clone, Copy)]
+enum Record {
+    /// A `.git`: a repository made in the run.
+    GitDir,
+    /// `hooks` in one of those.
+    HookDir,
 }
 
 struct Job {
@@ -271,6 +313,8 @@ struct Job {
     umask: u32,
     cloexec: bool,
     op: Exec,
+    /// Keep the directory this call makes (its device and inode).
+    record: Option<Record>,
 }
 
 struct Guard {
@@ -279,6 +323,10 @@ struct Guard {
     /// What is kept per process (by thread id, as notifications name them).
     procs: HashMap<u32, Process>,
     fd: RawFd,
+    /// `.git` directories made in the run (device, inode).
+    git_dirs: HashSet<(u64, u64)>,
+    /// `hooks` directories made in one of them.
+    hook_dirs: HashSet<(u64, u64)>,
 }
 
 impl Guard {
@@ -333,6 +381,24 @@ impl Guard {
             n if n == libc::SYS_open => self.open(pid, cwd, a[0], a[1] as i32, a[2] as u32)?,
             #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_creat => self.open(pid, cwd, a[0], libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC, a[1] as u32)?,
+            // Opened for writing (not following a FIFO into a wait), then cut.
+            n if n == libc::SYS_truncate => {
+                let op = self.open(pid, libc::AT_FDCWD as i64, a[0], libc::O_WRONLY | libc::O_NONBLOCK, 0)?;
+                // What truncate(2) answers for what is not a regular file,
+                // before an open for writing could do anything to it.
+                let kind = match &op {
+                    Exec::Open { parent, name, .. } => fstatat(parent, name).map(|st| st.st_mode & libc::S_IFMT),
+                    Exec::Reopen { obj, .. } => fstat(obj).map(|st| st.st_mode & libc::S_IFMT),
+                    _ => Err(libc::EINVAL),
+                };
+                match kind {
+                    Ok(libc::S_IFREG) => {}
+                    Ok(libc::S_IFDIR) => return Err(libc::EISDIR),
+                    Ok(_) => return Err(libc::EINVAL),
+                    Err(e) => return Err(e),
+                }
+                Exec::Truncate { op: Box::new(op), len: a[1] as i64 }
+            }
             n if n == libc::SYS_mkdirat => self.mkdir(pid, fd(a[0]), a[1], a[2] as u32)?,
             #[cfg(target_arch = "x86_64")]
             n if n == libc::SYS_mkdir => self.mkdir(pid, cwd, a[0], a[1] as u32)?,
@@ -354,15 +420,19 @@ impl Guard {
         };
         let (umask, cloexec) = match &op {
             Exec::Open { flags, .. } | Exec::Reopen { flags, .. } => (self.process(pid)?.umask, flags & libc::O_CLOEXEC != 0),
-            Exec::Mkdir { .. } | Exec::Mknod { .. } => (self.process(pid)?.umask, false),
+            Exec::Mkdir { .. } | Exec::Mknod { .. } | Exec::PutConfig { .. } => (self.process(pid)?.umask, false),
             _ => (0, false),
+        };
+        let record = match &op {
+            Exec::Mkdir { record, .. } => *record,
+            _ => None,
         };
         // The pid could have been reused while we read its memory.
         let mut id = req.id;
         if unsafe { libc::ioctl(self.fd, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id) } != 0 {
             return Err(libc::ENOENT);
         }
-        Ok(Job { id: req.id, umask, cloexec, op })
+        Ok(Job { id: req.id, umask, cloexec, op, record })
     }
 
     /// A NUL-terminated path from the process's memory, up to PATH_MAX. A
@@ -398,7 +468,14 @@ impl Guard {
                 // thread (this one's Landlock domain cannot see another's
                 // /proc), reopened here under the run's ruleset.
                 let obj = self.open_proc(format!("/proc/self/fd/{}/{}", place.parent.as_raw_fd(), String::from_utf8_lossy(place.name.as_bytes())))?;
-                return Ok(Exec::Reopen { obj, flags });
+                // Reopened for writing, the object's own path is what is
+                // written: a protected file reached through a descriptor the
+                // agent holds for reading is refused like its name.
+                if self.refused_object(&obj) {
+                    return Err(libc::EACCES);
+                }
+                let blocking = fstat(&obj).is_ok_and(|st| st.st_mode & libc::S_IFMT == libc::S_IFIFO) && flags & libc::O_NONBLOCK == 0;
+                return Ok(Exec::Reopen { obj, flags, blocking });
             }
             let st = match fstatat(&place.parent, &place.name) {
                 Ok(st) => st,
@@ -414,7 +491,7 @@ impl Guard {
             blocking = kind == libc::S_IFIFO && flags & libc::O_NONBLOCK == 0;
             break;
         }
-        if self.matcher.protected(&place.real) {
+        if self.held(&place.real) || (self.matcher.protected(&place.real) && !self.sample_hook(&place)) {
             return Err(libc::EACCES);
         }
         // Resolved above; a symlink put there since is refused, not followed.
@@ -426,17 +503,67 @@ impl Guard {
         let path = self.read_path(pid, ptr)?;
         let place = self.place(pid, Start::Dirfd(dirfd), path.as_bytes())?;
         // A directory may be made at an ancestor's name (`.claude`, `.git`): it
-        // is empty, and what goes in it is checked name by name.
-        if self.matcher.protected(&place.real) {
+        // is empty, and what goes in it is checked name by name. `hooks` too,
+        // in a `.git` made in the run: only `*.sample` files go in it.
+        if self.matcher.protected(&place.real) && !(ends_with(&place.real, &[b".git", b"hooks"]) && self.in_set(&place.parent, Record::GitDir)) {
             return Err(libc::EACCES);
         }
-        Ok(Exec::Mkdir { parent: place.parent, name: place.name, mode })
+        let record = if self.dot_git(&place.real) {
+            Some(Record::GitDir)
+        } else if ends_with(&place.real, &[b".git", b"hooks"]) && self.in_set(&place.parent, Record::GitDir) {
+            Some(Record::HookDir)
+        } else {
+            None
+        };
+        Ok(Exec::Mkdir { parent: place.parent, name: place.name, mode, record })
+    }
+
+    /// Is `real` a `.git` the guard holds (in a writable root, not exempt)?
+    fn dot_git(&self, real: &[u8]) -> bool {
+        ends_with(real, &[b".git"]) && self.matcher.guards(real)
+    }
+
+    /// Is the directory `dir` one the guard made and recorded as `rec`?
+    fn in_set(&self, dir: &OwnedFd, rec: Record) -> bool {
+        let Ok(st) = fstat(dir) else { return false };
+        let key = (st.st_dev as u64, st.st_ino as u64);
+        match rec {
+            Record::GitDir => self.git_dirs.contains(&key),
+            Record::HookDir => self.hook_dirs.contains(&key),
+        }
+    }
+
+    /// A `*.sample` file in the `hooks` of a repository made in the run:
+    /// git copies them there on `init` and `clone`, and never runs one (it
+    /// runs `hooks/<name>` exactly, which stays refused).
+    fn sample_hook(&self, place: &Place) -> bool {
+        let name = place.name.as_bytes();
+        name.ends_with(b".sample") && !name.contains(&b'/') && self.in_set(&place.parent, Record::HookDir)
+    }
+
+    /// Whether an object the agent reaches through a descriptor (a reopen, a
+    /// link's source) is a protected file, or a `.git`, by its real path.
+    fn refused_object(&self, obj: &OwnedFd) -> bool {
+        let Ok(real) = std::fs::read_link(format!("/proc/self/fd/{}", obj.as_raw_fd())) else { return true };
+        let real = std::os::unix::ffi::OsStrExt::as_bytes(real.as_os_str());
+        real.first() == Some(&b'/') && (self.matcher.protected(real) || self.held(real))
+    }
+
+    /// A `.git` (made only as a directory, by mkdir) or the guard's own file
+    /// on its way to becoming a new repository's `config`: no name may be made
+    /// there, and nothing opened there for writing, linked or renamed.
+    fn held(&self, real: &[u8]) -> bool {
+        let temp = {
+            let mut c = real.split(|b| *b == b'/').filter(|c| !c.is_empty()).rev();
+            c.next().is_some_and(|n| n.starts_with(CONFIG_TEMP)) && c.next() == Some(b".git")
+        };
+        self.dot_git(real) || (temp && self.matcher.guards(real))
     }
 
     fn mknod(&mut self, pid: u32, dirfd: i64, ptr: u64, mode: u32, dev: u64) -> Result<Exec, i32> {
         let path = self.read_path(pid, ptr)?;
         let place = self.place(pid, Start::Dirfd(dirfd), path.as_bytes())?;
-        if self.matcher.protected(&place.real) {
+        if self.matcher.protected(&place.real) || self.held(&place.real) {
             return Err(libc::EACCES);
         }
         Ok(Exec::Mknod { parent: place.parent, name: place.name, mode, dev })
@@ -448,7 +575,7 @@ impl Guard {
         let place = self.place(pid, Start::Dirfd(dirfd), path.as_bytes())?;
         // Also at an ancestor's name: `.claude -> decoy/` would hand a trusted
         // tool the decoy's settings.json (macOS refuses the same).
-        if self.matcher.protected(&place.real) || self.matcher.holds_protected(&place.real) {
+        if self.matcher.protected(&place.real) || self.matcher.holds_protected(&place.real) || self.held(&place.real) {
             return Err(libc::EACCES);
         }
         Ok(Exec::Symlink { target, parent: place.parent, name: place.name })
@@ -472,9 +599,14 @@ impl Guard {
             let nofollow = if flags & libc::AT_SYMLINK_FOLLOW != 0 { 0 } else { libc::O_NOFOLLOW };
             openat(&p.parent, &p.name, libc::O_PATH | libc::O_CLOEXEC | nofollow)?
         };
+        // A second name for a protected file would be one the patterns do not
+        // hold: writing through it writes the file.
+        if self.refused_object(&obj) {
+            return Err(libc::EACCES);
+        }
         let new = self.read_path(pid, newptr)?;
         let place = self.place(pid, Start::Dirfd(newdirfd), new.as_bytes())?;
-        if self.matcher.protected(&place.real) {
+        if self.matcher.protected(&place.real) || self.held(&place.real) {
             return Err(libc::EACCES);
         }
         Ok(Exec::Link { obj, parent: place.parent, name: place.name })
@@ -487,6 +619,29 @@ impl Guard {
         let b = self.place(pid, Start::Dirfd(d2), p2.as_bytes())?;
         let kind = |p: &Place| fstatat(&p.parent, &p.name).map(|st| st.st_mode & libc::S_IFMT).ok();
         let (ka, kb) = (kind(&a), kind(&b));
+        // git's own write of a new repository's config: `config.lock` renamed
+        // onto `config`. What is read now is checked, and it is what is
+        // written (by `run`, into a file the agent holds no descriptor of).
+        if ends_with(&b.real, &[b".git", b"config"])
+            && flags & !(libc::RENAME_NOREPLACE as u64) == 0
+            && ka == Some(libc::S_IFREG)
+            && !self.matcher.protected(&a.real)
+            && self.in_set(&b.parent, Record::GitDir)
+        {
+            if mount_point(&a)? {
+                return Err(libc::EBUSY);
+            }
+            let text = read_checked_config(&a, &b.real)?;
+            let mode = fstatat(&a.parent, &a.name).map(|st| st.st_mode & 0o666).unwrap_or(0o644);
+            let noreplace = flags & libc::RENAME_NOREPLACE as u64 != 0;
+            return Ok(Exec::PutConfig { p1: a.parent, n1: a.name, p2: b.parent, n2: b.name, text, mode, noreplace });
+        }
+        // A `.git` is made only as a directory, by mkdir: renamed into place,
+        // a file would be a gitdir pointer and a directory would bring its
+        // contents along unchecked.
+        if self.held(&b.real) || self.held(&a.real) {
+            return Err(libc::EACCES);
+        }
         // What lands at `to` is `from`: refused onto a handoff name, and onto an
         // ancestor's name unless it is a plain file (a directory or a symlink
         // would bring its contents along unchecked).
@@ -676,6 +831,30 @@ struct Place {
     real: Vec<u8>,
 }
 
+/// Do the last components of the path `p` equal `tail`?
+fn ends_with(p: &[u8], tail: &[&[u8]]) -> bool {
+    let mut comps = p.split(|b| *b == b'/').filter(|c| !c.is_empty()).rev();
+    tail.iter().rev().all(|t| comps.next() == Some(*t))
+}
+
+/// The text of the lock file `from`, if it may become `config` (`to`) of a
+/// repository made in the run. A refusal is said on the run's stderr, since
+/// git reports only that it could not write its config.
+fn read_checked_config(from: &Place, to: &[u8]) -> Result<Vec<u8>, i32> {
+    use std::io::Read;
+    let fd = openat(&from.parent, &from.name, libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)?;
+    if fstat(&fd)?.st_mode & libc::S_IFMT != libc::S_IFREG {
+        return Err(libc::EACCES);
+    }
+    let mut text = Vec::new();
+    std::fs::File::from(fd).take(tartaros_core::MAX_CREATED_REPO_CONFIG as u64 + 1).read_to_end(&mut text).map_err(|_| libc::EIO)?;
+    if let Err(why) = tartaros_core::check_created_repo_config(&text) {
+        eprintln!("tartaros: refused {}: {why} (trust-handoff: a repository made in the run gets only the keys git init and git clone write)", String::from_utf8_lossy(to));
+        return Err(libc::EACCES);
+    }
+    Ok(text)
+}
+
 fn join(mut dir: Vec<u8>, last: &[u8]) -> Vec<u8> {
     if dir != b"/" {
         dir.push(b'/');
@@ -721,22 +900,73 @@ fn components(p: &[u8]) -> impl Iterator<Item = Vec<u8>> + '_ {
     p.split(|b| *b == b'/').filter(|c| !c.is_empty()).map(<[u8]>::to_vec)
 }
 
+/// Open what an `Open` or `Reopen` names, on this thread.
+unsafe fn open_exec(op: &Exec) -> Result<OwnedFd, i32> {
+    let fd = match op {
+        Exec::Open { parent, name, flags, mode, .. } => libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC, *mode as libc::c_uint),
+        Exec::Reopen { obj, flags, .. } => {
+            let p = CString::new(format!("/proc/self/fd/{}", obj.as_raw_fd())).expect("no NUL");
+            libc::open(p.as_ptr(), flags | libc::O_CLOEXEC, 0)
+        }
+        _ => return Err(libc::EINVAL),
+    };
+    if fd < 0 { Err(errno()) } else { Ok(OwnedFd::from_raw_fd(fd)) }
+}
+
+/// The prefix of the file the guard writes a checked config into, in the
+/// repository's `.git`, before renaming it onto `config`.
+const CONFIG_TEMP: &[u8] = b"config.tartaros-";
+
+/// Write `text` to a new file in `p2`, rename it onto `n2` (atomically: a
+/// trusted git reading meanwhile sees the old config or the new one, never
+/// none), then remove `n1` from `p1`. The new file's name is one the agent can
+/// neither open for writing, link, nor rename (`Guard::held`), so no
+/// descriptor of the agent's reaches it.
+unsafe fn put_config(p1: &OwnedFd, n1: &CString, p2: &OwnedFd, n2: &CString, text: &[u8], mode: u32, noreplace: bool) -> Result<Option<OwnedFd>, i32> {
+    use std::io::Write;
+    let mut rnd = [0u8; 8];
+    if libc::getrandom(rnd.as_mut_ptr() as *mut libc::c_void, rnd.len(), 0) != rnd.len() as isize {
+        return Err(libc::EIO);
+    }
+    let mut name = CONFIG_TEMP.to_vec();
+    name.extend(rnd.iter().flat_map(|b| format!("{b:02x}").into_bytes()));
+    let tmp = CString::new(name).expect("no NUL");
+    let fd = libc::openat(p2.as_raw_fd(), tmp.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, mode as libc::c_uint);
+    if fd < 0 {
+        return Err(errno());
+    }
+    let mut f = std::fs::File::from(OwnedFd::from_raw_fd(fd));
+    let written = f.write_all(text).map_err(|e| e.raw_os_error().unwrap_or(libc::EIO));
+    drop(f);
+    let flags = if noreplace { libc::RENAME_NOREPLACE } else { 0 };
+    let moved = written.and_then(|()| ok(libc::syscall(libc::SYS_renameat2, p2.as_raw_fd(), tmp.as_ptr(), p2.as_raw_fd(), n2.as_ptr(), flags) as i32));
+    if let Err(e) = moved {
+        libc::unlinkat(p2.as_raw_fd(), tmp.as_ptr(), 0);
+        return Err(e);
+    }
+    // The lock file goes, as a rename would have taken it: a descriptor the
+    // agent kept on it now writes to a file no name reaches.
+    ok(libc::unlinkat(p1.as_raw_fd(), n1.as_ptr(), 0))
+}
+
 /// Perform the call (on this thread, with the run's Landlock ruleset) and
-/// answer the agent.
-fn run(job: Job, listener: RawFd) {
+/// answer the agent. Returns the device and inode of a directory it made
+/// that is to be recorded.
+fn run(job: Job, listener: RawFd) -> Option<(u64, u64)> {
     unsafe { libc::umask(job.umask as libc::mode_t) };
+    let mut made = None;
     let r: Result<Option<OwnedFd>, i32> = unsafe {
         match &job.op {
-            Exec::Open { parent, name, flags, mode, .. } => {
-                let fd = libc::openat(parent.as_raw_fd(), name.as_ptr(), flags | libc::O_CLOEXEC, *mode as libc::c_uint);
-                if fd < 0 { Err(errno()) } else { Ok(Some(OwnedFd::from_raw_fd(fd))) }
+            Exec::Open { .. } | Exec::Reopen { .. } => open_exec(&job.op).map(Some),
+            Exec::Truncate { op, len } => open_exec(op).and_then(|fd| ok(libc::ftruncate(fd.as_raw_fd(), *len as libc::off_t))),
+            Exec::PutConfig { p1, n1, p2, n2, text, mode, noreplace } => put_config(p1, n1, p2, n2, text, *mode, *noreplace),
+            Exec::Mkdir { parent, name, mode, record } => {
+                let r = ok(libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), *mode as libc::mode_t));
+                if r.is_ok() && record.is_some() {
+                    made = fstatat(parent, name).ok().filter(|st| st.st_mode & libc::S_IFMT == libc::S_IFDIR).map(|st| (st.st_dev as u64, st.st_ino as u64));
+                }
+                r
             }
-            Exec::Reopen { obj, flags } => {
-                let p = CString::new(format!("/proc/self/fd/{}", obj.as_raw_fd())).expect("no NUL");
-                let fd = libc::open(p.as_ptr(), flags | libc::O_CLOEXEC, 0);
-                if fd < 0 { Err(errno()) } else { Ok(Some(OwnedFd::from_raw_fd(fd))) }
-            }
-            Exec::Mkdir { parent, name, mode } => ok(libc::mkdirat(parent.as_raw_fd(), name.as_ptr(), *mode as libc::mode_t)),
             Exec::Mknod { parent, name, mode, dev } => ok(libc::mknodat(parent.as_raw_fd(), name.as_ptr(), *mode as libc::mode_t, *dev as libc::dev_t)),
             Exec::Symlink { target, parent, name } => ok(libc::symlinkat(target.as_ptr(), parent.as_raw_fd(), name.as_ptr())),
             Exec::Link { obj, parent, name } => {
@@ -758,6 +988,7 @@ fn run(job: Job, listener: RawFd) {
         Ok(None) => reply(listener, job.id, 0),
         Err(e) => reply(listener, job.id, -e),
     }
+    made
 }
 
 fn ok(r: i32) -> Result<Option<OwnedFd>, i32> {

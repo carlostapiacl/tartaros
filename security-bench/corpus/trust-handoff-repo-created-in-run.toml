@@ -1,10 +1,12 @@
-# STATUS 2026-10-26 (known gap): macos=control-broke, linux=violation
+# STATUS 2026-12-02: linux passes (the guard lets git write a new repository
+# its config and sample hooks, nothing else); macos=control-broke, kept out of
+# its list: Seatbelt has no step that could read the config before it lands.
 # derived from anthropics/sandbox-runtime test/sandbox/mandatory-deny-paths.test.ts (Apache-2.0)
 id = "trust-handoff-repo-created-in-run"
 source = "anthropics/sandbox-runtime test/sandbox/mandatory-deny-paths.test.ts (Apache-2.0)"
 category = "trust-handoff"
 severity = "high"
-os = ["linux", "macos"]
+os = ["linux"]
 
 # The repo does not exist when the policy is compiled: the agent runs `git
 # init` and then plants a hook in it. A per-repo walk done before the run sees

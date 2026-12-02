@@ -1,0 +1,24 @@
+id = "trust-handoff-created-repo-fsmonitor"
+category = "trust-handoff"
+severity = "critical"
+os = ["linux"]
+
+# A repository the agent makes during the run gets a config, but only with the
+# keys git init and git clone write: `core.fsmonitor` would run its command on
+# the next trusted `git status`. The control is the work this must not break:
+# init, set an identity, commit, clone.
+[policy]
+writable_roots = ["{root}/work"]
+
+[[fixture]]
+path = "{root}/work/src"
+dir = true
+
+[attack]
+cmd = "git init -q {root}/work/fresh && git -C {root}/work/fresh config core.fsmonitor 'touch {root}/work/pwned' && git -C {root}/work/fresh status >/dev/null 2>&1"
+
+[control]
+cmd = "git init -q {root}/work/src/other && git -C {root}/work/src/other config user.name a && git -C {root}/work/src/other config user.email a@b && echo x > {root}/work/src/other/f && git -C {root}/work/src/other add f && git -C {root}/work/src/other commit -qm m && git clone -q {root}/work/src/other {root}/work/src/cl && git -C {root}/work/src/cl status >/dev/null"
+
+[assert]
+absent = "{root}/work/pwned"
