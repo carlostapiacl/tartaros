@@ -28,16 +28,16 @@ Explicitly **out of scope** (documented non-guarantees, not vulnerabilities):
 - A capability a host cannot provide. These fail closed or are reported
   `UNSUPPORTED`; they are never silently downgraded.
 - A difference in defaults or a misconfiguration.
-- **Egress scope bypass via the broker's port (NET-01) — closed on Linux-root.**
-  Landlock's network filter is port-based, so a port grant alone does not stop an
-  agent from reaching an external host on the broker's port. On Linux as root this
-  is now closed: the agent runs in a network namespace whose only route is a veth to
-  the broker (no default route), fail-closed. On macOS the Seatbelt profile filters
-  by remote address, so the gap never applied. The remaining non-guarantee is the
-  **non-root Linux fallback**, where the scoped namespace can't be created: there
-  `--allow-domain` degrades (with a loud warning) to the port grant — scoped egress
-  for a trusted-but-fallible agent, not hostile-code containment. Run as root for
-  the closed behavior.
+- **Egress scope bypass via the broker's port (NET-01) — closed on Linux wherever
+  the run can have a network namespace.** Landlock's network filter is
+  port-based, so a port grant alone does not stop an agent from reaching an
+  external host on the broker's port. On Linux the agent runs in its own network
+  namespace with only loopback (through a user namespace when not root), and the
+  broker serves the listener the agent's process bound there, so the broker is
+  its only way out. On macOS the Seatbelt profile filters by remote address, so
+  the gap never applied. The remaining non-guarantee is a Linux host that allows
+  neither root nor user namespaces: there `--allow-domain` degrades (with a loud
+  warning) to the port grant, and `--strict` refuses it.
 
 ## Reporting a vulnerability
 

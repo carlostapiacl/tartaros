@@ -1015,6 +1015,14 @@ pub fn namespaces_by_default() -> bool {
     namespace::mount_ns_capable()
 }
 
+/// Can a run here get its own network namespace (root, or through a user
+/// namespace)? The CLI asks before choosing the NET-01 egress bridge
+/// ([`tartaros_core::Policy::egress_bridge`]).
+#[cfg(target_os = "linux")]
+pub fn private_netns_available() -> bool {
+    namespace::netns_capable()
+}
+
 /// Would this policy be enforced with the read-only bind-mount strategy (whole
 /// workspace writable + handoff bound read-only), rather than the write carve?
 /// Used by the CLI to decide whether to warn about the carve's create-at-root
@@ -1039,6 +1047,18 @@ fn confined_command(
     use std::process::Command;
 
     let err = |m: String| RunError { reason: m };
+
+    // NET-01 without root: the egress bridge needs the agent in its own network
+    // namespace (only loopback), exactly as --isolate-net builds it; the broker
+    // listener the child hands back is its one way out.
+    let bridged_policy;
+    let policy = if policy.egress_bridge.is_some() && !policy.isolate_network {
+        bridged_policy = Policy { isolate_network: true, ..policy.clone() };
+        &bridged_policy
+    } else {
+        policy
+    };
+    let egress_bridge = policy.egress_bridge.clone();
 
     // Can this run have its own mount namespace? Root with CAP_SYS_ADMIN can;
     // otherwise only if the host allows an unprivileged user namespace (probed).
@@ -1491,6 +1511,12 @@ fn confined_command(
             }
             if isolate_pids || isolate_network {
                 namespace::enter_namespaces(isolate_pids, isolate_network, &seccomp_progs)?;
+            }
+            // NET-01 bridge: bind the broker's port on this namespace's loopback and
+            // hand the listener to the supervisor. Before the lockdown and seccomp
+            // (it needs a unix socket). Fails closed.
+            if let Some(b) = &egress_bridge {
+                namespace::hand_off_listeners(b.fd, b.port, &b.relay_ports)?;
             }
             // Everything below mounts, so it needs a mount namespace of our own:
             // isolate_pids already made one; otherwise (including --isolate-net

@@ -5,6 +5,24 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Domain egress is scoped without root (NET-01, Linux).** The agent now runs
+  in its own network namespace, with only loopback, wherever the host allows a
+  user namespace, root or not. Before the lockdown the agent's process binds the
+  broker's port there and passes the listening socket to tartaros, which serves
+  the broker on it from the host network: the agent's one way out is its own
+  `127.0.0.1:<port>`, and a direct connect to any other address has no route.
+  sandbox-runtime closes the same gap with bwrap and socat relays over a unix
+  socket; passing the listener needs no relay process or helper binary. The
+  `--port` services are passed the same way and relayed to the host's loopback,
+  so a client that skips the proxy for loopback still reaches them. Under
+  `--strict` and `hostile-code`, `--allow-domain` works again instead of
+  refusing; the refusal remains only where the host allows neither root nor user
+  namespaces (Docker's default seccomp profile, hardened Ubuntu without
+  `tartaros setup apparmor`). A `--listen` port in such a run is reachable only
+  from inside it.
+
 ### Added
 
 - **Linux holds absent trust-handoff names at any depth (the trust-handoff
@@ -75,9 +93,9 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   `--allow-home-handoff`. sandbox-conformance's `trust-handoff-user-autostart`
   escaped under alpha.28; the contract and this change have the same author.
 
-- **`--strict` refuses domain egress it cannot scope (NET-01, Linux).** Without
-  root there is no scoped egress namespace, and the loopback broker leaves a port
-  grant that Landlock cannot pin to loopback: an agent that learns the port can
+- **`--strict` refuses domain egress it cannot scope (NET-01, Linux).** Where the
+  run can have no network namespace (no root, no user namespaces), the loopback
+  broker leaves a port grant that Landlock cannot pin to loopback: an agent that learns the port can
   reach an external host on it. That fallback used to run with a warning under
   every mode; under `--strict`, and the profiles that set it (`hostile-code`,
   `multi-tenant`), the run now refuses with exit 1, as strict does for any

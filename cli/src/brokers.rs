@@ -109,10 +109,12 @@ fn setup_masked_credentials(p: &mut Policy) -> Option<MaskedSetup> {
 /// host side as a CONNECT/forward proxy scoped to those hosts (with SSRF defense)
 /// and point the agent's HTTP(S)_PROXY at it. NET-01: a Landlock port grant alone
 /// cannot stop the agent reaching an external host on the broker's port, so on
-/// Linux-as-root we instead run the agent in a network namespace whose only route
-/// is a veth to the broker (no default route) — the broker becomes the one door out
-/// at the network layer, fail-closed. macOS filters egress by address (no gap). The
-/// non-root fallback is the bare port grant with a loud NET-01 warning.
+/// Linux the agent runs in its own network namespace with only loopback (through a
+/// user namespace when not root) and the broker serves the listener the child
+/// bound there — the broker is the one door out at the network layer. Where the
+/// host allows no namespace at all, root still gets the veth namespace; macOS
+/// filters egress by address (no gap). The last fallback is the bare port grant
+/// with a loud NET-01 warning, refused under --strict.
 pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> EgressGuard {
     if p.allow_domains.is_empty() {
         return Default::default();
@@ -196,7 +198,62 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
         }
     };
 
-    // NET-01 closure (Linux, root): run the agent in a network namespace whose only
+    // NET-01 closure (Linux, any user): the agent gets its own network namespace
+    // with only loopback (a user namespace makes it without root), and the child
+    // hands the listening socket it bound there to this process, where the broker
+    // serves it from the host network. The agent's one way out is its own
+    // 127.0.0.1:<port>; nothing else has a route. sandbox-runtime closes the same
+    // gap with bwrap --unshare-net and socat relays over a unix socket; here the
+    // listener itself crosses, so no relay process or helper binary is needed.
+    #[cfg(target_os = "linux")]
+    if loopback_ports.len() > tartaros_core::EgressBridge::MAX_RELAYS {
+        eprintln!(
+            "tartaros: warning: more than {} --port services; the agent cannot get its own network namespace",
+            tartaros_core::EgressBridge::MAX_RELAYS
+        );
+    } else if tartaros_linux::private_netns_available() {
+        match bridge_channel() {
+            Ok((ours, theirs)) => {
+                let broker = make_broker();
+                let port = (BRIDGE_PORT..)
+                    .find(|q| !p.listen_ports.contains(q) && !loopback_ports.contains(q))
+                    .unwrap_or(BRIDGE_PORT);
+                let relays = loopback_ports.clone();
+                std::thread::spawn(move || match receive_listeners(ours, relays.len() + 1) {
+                    Ok(mut listeners) => {
+                        // The declared local services: each listener in the agent's
+                        // namespace leads to the same port on the host's loopback.
+                        for (listener, port) in listeners.split_off(1).into_iter().zip(relays) {
+                            std::thread::spawn(move || relay_to_host_loopback(listener, port));
+                        }
+                        let mut sink = Tee(tartaros_broker::RefusalReport::stderr(), open_sink());
+                        let _ = broker.serve(listeners.remove(0), &mut sink);
+                    }
+                    // The child refuses to run without handing them over (fail
+                    // closed), so this is only reached when the launch failed.
+                    Err(_) => {}
+                });
+                p.egress_bridge = Some(tartaros_core::EgressBridge { fd: theirs, port, relay_ports: loopback_ports.clone() });
+                p.local_ports.push(port);
+                // Loopback stays out of the proxy, as with the loopback broker: the
+                // declared ports are relayed, and nothing else listens there.
+                set_proxy(p, "127.0.0.1", port, true);
+                if !p.listen_ports.is_empty() {
+                    eprintln!("tartaros: note: --listen ports are on the agent's own loopback; with --allow-domain they are reachable only from inside the run");
+                }
+                eprintln!(
+                    "tartaros: egress broker on the agent's own 127.0.0.1:{port} — allowed: {} ({}; NET-01 closed: the agent's network namespace has no route except to the broker)",
+                    hosts.join(", "),
+                    tunnel_note(masked.is_some())
+                );
+                return Default::default();
+            }
+            Err(e) => eprintln!("tartaros: warning: cannot open the egress bridge channel ({e})"),
+        }
+    }
+
+    // NET-01 closure, older path (Linux, root with iproute2), now reached only when
+    // the namespace probe above fails: run the agent in a network namespace whose only
     // route is a veth to the broker's host IP — no default route — so it reaches the
     // broker and nothing else. Fail-closed: if the namespace cannot be built AND
     // verified isolating, tear down and fall back to the loopback broker with the
@@ -264,14 +321,14 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
         return Default::default();
     }
 
-    // Fallback (macOS, non-root Linux, or netns setup failed): loopback broker.
+    // Fallback (macOS, or a Linux host with neither root nor user namespaces): loopback broker.
     #[cfg(not(target_os = "windows"))]
     {
     // Under --strict (and the profiles that set it) a guarantee the host cannot give
     // aborts the run: on Linux the loopback broker leaves the NET-01 gap open.
     #[cfg(target_os = "linux")]
     if egress_strict() {
-        eprintln!("tartaros: strict mode: --allow-domain needs the scoped egress network namespace, which needs root on this host; {NET01_STRICT}");
+        eprintln!("tartaros: strict mode: --allow-domain needs the agent in its own network namespace, which this host does not allow (no root with CAP_SYS_ADMIN, and no user namespaces); {NET01_STRICT}");
         exit(1);
     }
     let broker = make_broker();
@@ -379,12 +436,89 @@ fn random_token() -> std::io::Result<String> {
 /// not only set by `--settings`: then domain egress the host cannot scope refuses.
 pub(crate) static EGRESS_STRICT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The port the agent's broker listens on inside its own network namespace. Any
+/// port is free there; a `--listen` port it would clash with moves it up.
+#[cfg(target_os = "linux")]
+const BRIDGE_PORT: u16 = 3128;
+
+/// A unix socketpair for the bridge: (supervisor's end, child's end). Both
+/// close-on-exec, so neither reaches the agent or any other program run here.
+#[cfg(target_os = "linux")]
+fn bridge_channel() -> std::io::Result<(i32, i32)> {
+    let mut fds = [-1; 2];
+    if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((fds[0], fds[1]))
+}
+
+/// Wait for the child's listening sockets (one SCM_RIGHTS message, `want` of
+/// them: the broker's first, then the relayed local services) on `chan`.
+#[cfg(target_os = "linux")]
+fn receive_listeners(chan: i32, want: usize) -> std::io::Result<Vec<std::net::TcpListener>> {
+    use std::os::fd::FromRawFd;
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr() as *mut libc::c_void, iov_len: 1 };
+    let mut space = [0u64; 32]; // aligned room for one cmsghdr + MAX_RELAYS + 1 ints
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = space.as_mut_ptr() as *mut libc::c_void;
+    msg.msg_controllen = std::mem::size_of_val(&space) as _;
+    let n = loop {
+        let n = unsafe { libc::recvmsg(chan, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            break n;
+        }
+    };
+    unsafe { libc::close(chan) };
+    if n <= 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "no listener from the child"));
+    }
+    unsafe {
+        let h = libc::CMSG_FIRSTHDR(&msg);
+        if h.is_null() || (*h).cmsg_level != libc::SOL_SOCKET || (*h).cmsg_type != libc::SCM_RIGHTS {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no descriptor in the message"));
+        }
+        let data = libc::CMSG_DATA(h) as *const libc::c_int;
+        let count = ((*h).cmsg_len as usize - libc::CMSG_LEN(0) as usize) / std::mem::size_of::<libc::c_int>();
+        let listeners: Vec<_> = (0..count)
+            .map(|k| std::net::TcpListener::from_raw_fd(std::ptr::read_unaligned(data.add(k))))
+            .collect();
+        if listeners.len() != want {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "wrong number of listeners"));
+        }
+        Ok(listeners)
+    }
+}
+
+/// Serve one declared local service: every connection the agent makes to its
+/// own `127.0.0.1:port` is joined to the host's `127.0.0.1:port`.
+#[cfg(target_os = "linux")]
+fn relay_to_host_loopback(listener: std::net::TcpListener, port: u16) {
+    for conn in listener.incoming() {
+        let Ok(inside) = conn else { continue };
+        std::thread::spawn(move || {
+            let Ok(outside) = std::net::TcpStream::connect(("127.0.0.1", port)) else { return };
+            let (Ok(mut in_r), Ok(mut out_w)) = (inside.try_clone(), outside.try_clone()) else { return };
+            let up = std::thread::spawn(move || {
+                let _ = std::io::copy(&mut in_r, &mut out_w);
+                let _ = out_w.shutdown(std::net::Shutdown::Write);
+            });
+            let (mut out_r, mut in_w) = (outside, inside);
+            let _ = std::io::copy(&mut out_r, &mut in_w);
+            let _ = in_w.shutdown(std::net::Shutdown::Write);
+            let _ = up.join();
+        });
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn egress_strict() -> bool {
     EGRESS_STRICT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(target_os = "linux")]
-const NET01_STRICT: &str = "without it egress scoping would rely on a port grant that Landlock cannot pin to loopback (NET-01), so the run refuses. Run as root, or drop --strict to accept the loopback broker with that gap.";
+const NET01_STRICT: &str = "without it egress scoping would rely on a port grant that Landlock cannot pin to loopback (NET-01), so the run refuses. Allow user namespaces (`tartaros setup apparmor` on Ubuntu 23.10+; in a container, a seccomp profile that permits them) or run as root, or drop --strict to accept the loopback broker with that gap.";
 #[cfg(target_os = "linux")]
-const NET01_FALLBACK: &str = "egress scoping now relies on a port grant that Landlock cannot pin to loopback (NET-01) — a malicious agent that learns the port could reach an external host on it, bypassing the broker. Safe for a trusted-but-fallible agent; for hostile code run as root so the scoped network namespace can be used.";
+const NET01_FALLBACK: &str = "egress scoping now relies on a port grant that Landlock cannot pin to loopback (NET-01) — a malicious agent that learns the port could reach an external host on it, bypassing the broker. Safe for a trusted-but-fallible agent; for hostile code allow user namespaces (or run as root) so the agent gets its own network namespace.";

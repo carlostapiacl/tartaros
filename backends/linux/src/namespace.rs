@@ -271,6 +271,39 @@ pub(crate) fn mount_ns_capable() -> bool {
     }
 }
 
+/// Can this host give a run its own network namespace with loopback up, the
+/// NET-01 bridge's precondition? Root with CAP_SYS_ADMIN directly, anyone else
+/// through a user namespace. Probed in a throwaway child, once per process.
+pub(crate) fn netns_capable() -> bool {
+    static CACHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let privileged = privileged();
+        let (uid_map, gid_map) = uid_gid_maps();
+        unsafe {
+            let pid = libc::fork();
+            if pid < 0 {
+                return false;
+            }
+            if pid == 0 {
+                if !privileged && enter_user_namespace(&uid_map, &gid_map).is_err() {
+                    libc::_exit(1);
+                }
+                if libc::unshare(libc::CLONE_NEWNET) != 0 || bring_up_loopback().is_err() {
+                    libc::_exit(1);
+                }
+                libc::_exit(0);
+            }
+            let mut status: libc::c_int = 0;
+            while libc::waitpid(pid, &mut status, 0) < 0 {
+                if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return false;
+                }
+            }
+            (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0
+        }
+    })
+}
+
 /// Real root holding CAP_SYS_ADMIN: creates namespaces and mounts directly.
 /// Everyone else, root without that capability included, goes through a user
 /// namespace (`enter_user_namespace`), where root keeps uid 0 and its
@@ -626,6 +659,84 @@ pub(crate) unsafe fn bring_up_loopback() -> std::io::Result<()> {
     if rc != 0 {
         return Err(err);
     }
+    Ok(())
+}
+
+/// NET-01 bridge (child, post-fork, in its own network namespace with `lo` up):
+/// bind `127.0.0.1:port` and each of `relays`, listen, and send the listening
+/// sockets (in that order) over `chan` with SCM_RIGHTS to the supervisor, which
+/// serves the broker on the first and relays the others to the host's loopback.
+/// Then close them all here: the agent keeps none, and its only way out is a
+/// connect to its own loopback. sandbox-runtime gets the same shape with socat
+/// relays over a unix socket; passing the listeners themselves needs no relay
+/// process inside and no helper binary. No allocation (post-fork). Fails closed.
+pub(crate) unsafe fn hand_off_listeners(chan: libc::c_int, port: u16, relays: &[u16]) -> std::io::Result<()> {
+    const MAX: usize = tartaros_core::EgressBridge::MAX_RELAYS + 1;
+    let mut fds = [-1 as libc::c_int; MAX];
+    let mut n = 0;
+    let fail = |fds: &[libc::c_int]| {
+        let e = std::io::Error::last_os_error();
+        for &fd in fds {
+            libc::close(fd);
+        }
+        libc::close(chan);
+        Err(e)
+    };
+    if relays.len() + 1 > MAX {
+        libc::close(chan);
+        return Err(std::io::Error::from_raw_os_error(libc::E2BIG));
+    }
+    for &q in std::iter::once(&port).chain(relays) {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        if fd < 0 {
+            return fail(&fds[..n]);
+        }
+        fds[n] = fd;
+        n += 1;
+        let mut addr: libc::sockaddr_in = std::mem::zeroed();
+        addr.sin_family = libc::AF_INET as libc::sa_family_t;
+        addr.sin_port = q.to_be();
+        addr.sin_addr.s_addr = u32::from_be_bytes([127, 0, 0, 1]).to_be();
+        if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_in>() as u32) != 0
+            || libc::listen(fd, 1024) != 0
+        {
+            return fail(&fds[..n]);
+        }
+    }
+    // One byte of payload carrying the descriptors.
+    let mut byte = [0u8; 1];
+    let mut iov = libc::iovec { iov_base: byte.as_mut_ptr() as *mut libc::c_void, iov_len: 1 };
+    // Room for one cmsghdr + MAX ints, aligned for cmsghdr.
+    #[repr(C)]
+    struct Cmsg {
+        hdr: libc::cmsghdr,
+        fds: [libc::c_int; MAX],
+        _pad: [u8; 8],
+    }
+    let mut cmsg: Cmsg = std::mem::zeroed();
+    let bytes = (n * std::mem::size_of::<libc::c_int>()) as u32;
+    let mut msg: libc::msghdr = std::mem::zeroed();
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = &mut cmsg as *mut Cmsg as *mut libc::c_void;
+    msg.msg_controllen = libc::CMSG_SPACE(bytes) as _;
+    let h = libc::CMSG_FIRSTHDR(&msg);
+    (*h).cmsg_level = libc::SOL_SOCKET;
+    (*h).cmsg_type = libc::SCM_RIGHTS;
+    (*h).cmsg_len = libc::CMSG_LEN(bytes) as _;
+    std::ptr::copy_nonoverlapping(fds.as_ptr() as *const u8, libc::CMSG_DATA(h), bytes as usize);
+    loop {
+        if libc::sendmsg(chan, &msg, libc::MSG_NOSIGNAL) == 1 {
+            break;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return fail(&fds[..n]);
+        }
+    }
+    for &fd in &fds[..n] {
+        libc::close(fd);
+    }
+    libc::close(chan);
     Ok(())
 }
 

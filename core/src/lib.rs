@@ -76,6 +76,26 @@ pub enum Network {
     Allowed,
 }
 
+/// See [`Policy::egress_bridge`]: where the child hands its loopback listeners.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressBridge {
+    /// The child's end of a unix socketpair (SOCK_CLOEXEC, so the agent never
+    /// inherits it past exec).
+    pub fd: i32,
+    /// The broker's loopback port in the agent's own network namespace.
+    pub port: u16,
+    /// The declared local services (`--port`): the child binds these too, and the
+    /// supervisor relays each to the same port on the host's loopback, so a
+    /// client that skips the proxy for loopback still reaches them. At most
+    /// [`EgressBridge::MAX_RELAYS`].
+    pub relay_ports: Vec<u16>,
+}
+
+impl EgressBridge {
+    /// How many local services one bridge relays (one SCM_RIGHTS message).
+    pub const MAX_RELAYS: usize = 32;
+}
+
 /// A complete, backend-independent confinement policy.
 #[derive(Debug, Clone, Default)]
 pub struct Policy {
@@ -288,6 +308,14 @@ pub struct Policy {
     /// builds the netns; the backend joins it in `pre_exec`. `None` = no scoped
     /// netns (ordinary host-network posture).
     pub egress_netns: Option<String>,
+    /// Runtime-only (Linux, not from config): NET-01 scoping without root. The
+    /// agent gets a private network namespace with only loopback (through a user
+    /// namespace when not root); in it, before the lockdown, the child binds
+    /// `127.0.0.1:port` (and the declared local ports) and sends those listening sockets over `fd` (one end of a
+    /// unix socketpair) to the supervisor, whose broker serves it from the host
+    /// network. The agent reaches the broker on its own loopback and has no route
+    /// to anything else. `None` = not in use.
+    pub egress_bridge: Option<EgressBridge>,
     /// Opt-in (Linux): install a seccomp filter that denies a curated set of
     /// dangerous, rarely-needed syscalls (kernel-module load, kexec, keyring,
     /// bpf, perf, ptrace, process_vm_*, mount/unshare/setns, reboot/time/swap).
