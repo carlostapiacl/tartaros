@@ -73,6 +73,24 @@ fn apparmor_unsafe_path(bin: &std::path::Path, meta: impl Fn(&std::path::Path) -
     None
 }
 
+/// Where to put the copy the refusal asks for: the first of the usual places whose
+/// existing directories only root can change (`install -D` makes the rest as root). On
+/// a host where `/usr/local/bin` itself is writable by a user, suggesting it again
+/// would only be refused again.
+#[cfg(any(target_os = "linux", test))]
+fn apparmor_install_target(meta: impl Fn(&std::path::Path) -> std::io::Result<(u32, u32)>) -> std::path::PathBuf {
+    const CANDIDATES: [&str; 3] = ["/usr/local/bin/tartaros", "/usr/local/libexec/tartaros/tartaros", "/usr/libexec/tartaros/tartaros"];
+    CANDIDATES
+        .iter()
+        .map(std::path::Path::new)
+        .find(|candidate| {
+            let existing = candidate.ancestors().skip(1).find(|dir| meta(dir).is_ok()).unwrap_or(std::path::Path::new("/"));
+            apparmor_unsafe_path(existing, &meta).is_none()
+        })
+        .unwrap_or(std::path::Path::new(CANDIDATES[2]))
+        .to_path_buf()
+}
+
 #[cfg(target_os = "linux")]
 fn setup_apparmor(args: &[String]) -> ! {
     use std::os::unix::fs::MetadataExt;
@@ -89,9 +107,10 @@ fn setup_apparmor(args: &[String]) -> ! {
         eprintln!(
             "tartaros: refusing: {why}. A profile that grants user namespaces to it would lift the \
              host's restriction for whoever can replace it. Install a copy only root can change, \
-             and set up that one:\n  sudo install -m755 {} /usr/local/bin/tartaros\n  \
-             sudo /usr/local/bin/tartaros setup apparmor",
-            bin.display()
+             and set up that one:\n  sudo install -D -m755 {} {target}\n  \
+             sudo {target} setup apparmor",
+            bin.display(),
+            target = apparmor_install_target(|p| std::fs::metadata(p).map(|m| (m.uid(), m.mode()))).display()
         );
         exit(EXIT_POLICY_REFUSED);
     }
@@ -141,7 +160,7 @@ fn setup_apparmor(args: &[String]) -> ! {
 
 #[cfg(test)]
 mod apparmor_tests {
-    use super::{apparmor_profile, apparmor_unsafe_path, APPARMOR_HEADER};
+    use super::{apparmor_install_target, apparmor_profile, apparmor_unsafe_path, APPARMOR_HEADER};
     use std::path::Path;
 
     #[test]
@@ -168,5 +187,23 @@ mod apparmor_tests {
         for odd in ["/opt/my tools/tartaros", "/opt/t*/tartaros", "relative/tartaros"] {
             assert!(apparmor_unsafe_path(Path::new(odd), root).is_some(), "{odd}");
         }
+    }
+
+    #[test]
+    fn the_copy_goes_where_root_alone_can_change_it() {
+        let missing = || Err(std::io::Error::from(std::io::ErrorKind::NotFound));
+        let root = |p: &Path| if p.starts_with("/usr/local/libexec") { missing() } else { Ok((0, 0o755)) };
+        assert_eq!(apparmor_install_target(root), Path::new("/usr/local/bin/tartaros"));
+        // A CI runner: /usr/local/bin is writable by its user, /usr/local is not.
+        let runner = |p: &Path| {
+            if p.starts_with("/usr/local/libexec") {
+                missing()
+            } else {
+                Ok((if p == Path::new("/usr/local/bin") { 1001 } else { 0 }, 0o755))
+            }
+        };
+        assert_eq!(apparmor_install_target(runner), Path::new("/usr/local/libexec/tartaros/tartaros"));
+        let all_local = |p: &Path| Ok((if p.starts_with("/usr/local") { 1001 } else { 0 }, 0o755));
+        assert_eq!(apparmor_install_target(all_local), Path::new("/usr/libexec/tartaros/tartaros"));
     }
 }
