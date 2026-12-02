@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.31] — 2026-12-02
+
 ### Fixed
 
 - **`.git/commondir` is a trust-handoff name (Linux, macOS; critical).** git
