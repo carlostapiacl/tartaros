@@ -141,7 +141,8 @@ than you asked for.
   socket there stops resolving), and, when the policy grants no network at all, an
   empty network namespace (abstract unix sockets are per network namespace). These
   require CAP_SYS_ADMIN; a non-root user gets it by entering a user namespace first
-  (as bubblewrap does). Where a host forbids
+  (as bubblewrap does), and so, next release, does a root without it (a container's
+  default capability set), whose capabilities are dropped before exec as always. Where a host forbids
   unprivileged user namespaces (hardened Ubuntu with
   `apparmor_restrict_unprivileged_userns=1`, Debian/Arch with
   `unprivileged_userns_clone=0`, or a container without CAP_SYS_ADMIN) the two

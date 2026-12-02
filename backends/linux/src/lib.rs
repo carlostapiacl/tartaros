@@ -1080,10 +1080,10 @@ fn confined_command(
     // inside a user namespace. If the host forbids unprivileged user namespaces
     // (hardened Ubuntu/Debian/Arch, or a container without CAP_SYS_ADMIN) we REFUSE
     // rather than run without the isolation the caller asked for — never a silent
-    // downgrade. Root never hits this. (The bind-mount strategy degrades to the
+    // downgrade. Root with CAP_SYS_ADMIN never hits this. (The bind-mount strategy degrades to the
     // Landlock carve in the same case, by design — option B — so it is not refused.)
     if (policy.isolate_pids || policy.isolate_network)
-        && unsafe { libc::geteuid() } != 0
+        && !namespace::privileged()
         && !namespace::mount_ns_capable()
     {
         return Err(err(format!(
@@ -1421,6 +1421,8 @@ fn confined_command(
         .as_ref()
         .and_then(|n| std::ffi::CString::new(format!("/var/run/netns/{n}")).ok());
     let (userns_uid_map, userns_gid_map) = namespace::uid_gid_maps();
+    // Read in the parent (it parses /proc): the child only branches on it.
+    let privileged = namespace::privileged();
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
     // Scrub the inherited environment to the policy's allowlist (F-13): a secret in
@@ -1476,13 +1478,13 @@ fn confined_command(
             // the bind-mount remounts all succeed unprivileged wherever the host
             // permits it. We enter it ONCE here so --isolate-pids and the bind
             // mounts share the same userns (entering it twice would nest and break
-            // the uid maps). Real root already has CAP_SYS_ADMIN and skips it. The
+            // the uid maps). Real root with CAP_SYS_ADMIN skips it; root without it (a
+            // container's default set) goes through it like any other user. The
             // parent refused up front if isolation was requested on a host that
             // forbids the userns, so reaching here means these steps will work.
             // Must precede the Landlock lockdown (mounting /proc, loopback, and the
             // binds need CAP_SYS_ADMIN and an unrestricted mount tree). Fails closed.
-            let not_root = libc::geteuid() != 0;
-            let need_userns = not_root
+            let need_userns = !privileged
                 && (isolate_pids || isolate_network || !robind_cstrings.is_empty() || private_shm);
             if need_userns {
                 namespace::enter_user_namespace(&userns_uid_map, &userns_gid_map)?;
@@ -1758,7 +1760,7 @@ pub fn host_blocks_run(policy: &Policy) -> Option<String> {
         return Some("network confinement requested but Landlock network rules unavailable (needs Linux >= 6.7); run refuses".into());
     }
     if (policy.isolate_pids || policy.isolate_network)
-        && unsafe { libc::geteuid() } != 0
+        && !namespace::privileged()
         && !namespace::mount_ns_capable()
     {
         let which = if policy.isolate_pids { "pids" } else { "net" };

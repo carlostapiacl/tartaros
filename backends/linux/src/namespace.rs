@@ -230,11 +230,11 @@ unsafe fn write_proc_self(path: &std::ffi::CStr, data: &[u8]) -> std::io::Result
 /// success via its exit code. The probe runs in its own namespaces, so it never
 /// affects this process; a false result means we fall back to the Landlock carve.
 pub(crate) fn mount_ns_capable() -> bool {
-    if unsafe { libc::geteuid() } == 0 {
-        // Root has the privilege only with CAP_SYS_ADMIN: a container's root
-        // usually runs without it (Docker's default set), and unshare fails.
-        return has_cap_sys_admin();
+    if privileged() {
+        return true;
     }
+    // Anyone else, a container's root without CAP_SYS_ADMIN included (Docker's
+    // default set), can have one only inside a user namespace: probe that path.
     // Build the maps BEFORE the fork (allocation in the parent is fine).
     let (uid_map, gid_map) = uid_gid_maps();
     unsafe {
@@ -269,6 +269,14 @@ pub(crate) fn mount_ns_capable() -> bool {
         }
         (status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0
     }
+}
+
+/// Real root holding CAP_SYS_ADMIN: creates namespaces and mounts directly.
+/// Everyone else, root without that capability included, goes through a user
+/// namespace (`enter_user_namespace`), where root keeps uid 0 and its
+/// capabilities are dropped before exec (`drop_all_capabilities`).
+pub(crate) fn privileged() -> bool {
+    (unsafe { libc::geteuid() }) == 0 && has_cap_sys_admin()
 }
 
 /// Whether CAP_SYS_ADMIN is in this process's effective set (`CapEff` in
@@ -314,6 +322,12 @@ pub(crate) fn userns_blocker_hint() -> String {
             Run as root, raise the cap with `sudo sysctl -w \
             user.max_user_namespaces=<N>`, or run inside a container that provides \
             CAP_SYS_ADMIN."
+            .into();
+    }
+    if unsafe { libc::geteuid() } == 0 {
+        return "this root has no CAP_SYS_ADMIN and the unshare(CLONE_NEWUSER) was \
+            refused (Docker's default seccomp profile refuses it). Start the container \
+            with CAP_SYS_ADMIN, or with a seccomp profile that allows unshare."
             .into();
     }
     "this host denies unprivileged user namespaces (no CAP_SYS_ADMIN, and the \

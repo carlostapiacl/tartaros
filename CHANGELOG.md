@@ -56,6 +56,17 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ### Changed
 
+- **Root without CAP_SYS_ADMIN gets its namespaces through a user namespace (Linux).**
+  A container's root usually lacks CAP_SYS_ADMIN (Docker's default set): a run
+  that asked for PID or network isolation (`--isolate-pids`, `--profile
+  hostile-code`) failed at spawn with "Operation not permitted", and the
+  bind-mount strategy fell back to the Landlock carve. Root now enters a user
+  namespace the way a non-root user does, keeping uid 0 there with every
+  capability dropped before exec; where that is refused too (Docker's default
+  seccomp profile) the run refuses up front and says how to start the container.
+  sandbox-conformance's hardened run could not start `isolation-no-effective-caps`
+  for this reason.
+
 - **The home-handoff set covers what the session starts by itself.** Systemd
   user units (`.config/systemd/user`, `.local/share/systemd/user`), XDG autostart
   entries (`.config/autostart`), `environment.d` (which can set `LD_PRELOAD` for
