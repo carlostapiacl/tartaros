@@ -504,9 +504,8 @@ pub struct HandoffMatcher {
 
 impl HandoffMatcher {
     pub fn new(policy: &Policy) -> Self {
-        use std::os::unix::ffi::OsStrExt;
         let bytes = |p: &Path| {
-            let b = resolve_best_effort(p).as_os_str().as_bytes().to_vec();
+            let b = resolve_best_effort(p).as_os_str().as_encoded_bytes().to_vec();
             if b.len() > 1 && b.ends_with(b"/") { b[..b.len() - 1].to_vec() } else { b }
         };
         let mut roots: Vec<Vec<u8>> = policy.writable_roots.iter().map(|r| bytes(r)).collect();
