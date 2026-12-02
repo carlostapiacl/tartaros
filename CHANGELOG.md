@@ -5,23 +5,7 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-### Changed
-
-- **Domain egress is scoped without root (NET-01, Linux).** The agent now runs
-  in its own network namespace, with only loopback, wherever the host allows a
-  user namespace, root or not. Before the lockdown the agent's process binds the
-  broker's port there and passes the listening socket to tartaros, which serves
-  the broker on it from the host network: the agent's one way out is its own
-  `127.0.0.1:<port>`, and a direct connect to any other address has no route.
-  sandbox-runtime closes the same gap with bwrap and socat relays over a unix
-  socket; passing the listener needs no relay process or helper binary. The
-  `--port` services are passed the same way and relayed to the host's loopback,
-  so a client that skips the proxy for loopback still reaches them. Under
-  `--strict` and `hostile-code`, `--allow-domain` works again instead of
-  refusing; the refusal remains only where the host allows neither root nor user
-  namespaces (Docker's default seccomp profile, hardened Ubuntu without
-  `tartaros setup apparmor`). A `--listen` port in such a run is reachable only
-  from inside it.
+## [0.1.0-alpha.29] — 2026-12-02
 
 ### Added
 
@@ -73,6 +57,22 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   `corpus-known-gaps/trust-handoff-opencode-nested-absent.toml`.
 
 ### Changed
+
+- **Domain egress is scoped without root (NET-01, Linux).** The agent now runs
+  in its own network namespace, with only loopback, wherever the host allows a
+  user namespace, root or not. Before the lockdown the agent's process binds the
+  broker's port there and passes the listening socket to tartaros, which serves
+  the broker on it from the host network: the agent's one way out is its own
+  `127.0.0.1:<port>`, and a direct connect to any other address has no route.
+  sandbox-runtime closes the same gap with bwrap and socat relays over a unix
+  socket; passing the listener needs no relay process or helper binary. The
+  `--port` services are passed the same way and relayed to the host's loopback,
+  so a client that skips the proxy for loopback still reaches them. Under
+  `--strict` and `hostile-code`, `--allow-domain` works again instead of
+  refusing; the refusal remains only where the host allows neither root nor user
+  namespaces (Docker's default seccomp profile, hardened Ubuntu without
+  `tartaros setup apparmor`). A `--listen` port in such a run is reachable only
+  from inside it.
 
 - **Root without CAP_SYS_ADMIN gets its namespaces through a user namespace (Linux).**
   A container's root usually lacks CAP_SYS_ADMIN (Docker's default set): a run
