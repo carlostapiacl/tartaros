@@ -5,7 +5,10 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-## [0.1.0-alpha.29] — 2026-12-02
+## [0.1.0-alpha.30] — 2026-12-02
+
+The `v0.1.0-alpha.29` tag has no release: its Windows build failed, and the fix
+ships here.
 
 ### Added
 
