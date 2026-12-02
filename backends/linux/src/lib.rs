@@ -1123,9 +1123,9 @@ fn confined_command(
     }
 
     // Request up to ABI v5 (TCP port rules arrived in v4, kernel 6.7); BestEffort
-    // degrades on older kernels. NOTE: on a kernel without Landlock network
-    // support, network rules are silently dropped — net confinement needs
-    // kernel >= 6.7. Filesystem confinement still applies.
+    // degrades on older kernels. A run that asks for network confinement on a
+    // kernel without Landlock network rules is refused below
+    // (`landlock_net_supported`), not run with the network open.
     let abi = ABI::V5;
     let read_only = AccessFs::from_read(abi);
     let all = AccessFs::from_all(abi);
