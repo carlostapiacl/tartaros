@@ -79,8 +79,8 @@ backend, learn mode, and Linux hosts without user namespaces where
 - [ ] **Not-yet-existing handoff paths under the bind-mount strategy (Linux):
       what's left.** Absent top-level handoff paths are held by a placeholder
       (alpha.7, alpha.18, alpha.21); a name nested below the root and a repository
-      the agent creates during the run by the trust-handoff guard (next release,
-      Linux 5.9+, `--allow-nested-handoff` turns it off). Still open: kernels older
+      the agent creates during the run by the trust-handoff guard (0.1.0-alpha.30, and
+      `git init`/`git clone` in a writable root since 0.1.0-alpha.32; Linux 5.9+, `--allow-nested-handoff` turns it off). Still open: kernels older
       than 5.9, and making the guard cheaper (about 60 µs per name made).
 - [ ] **Create-at-root on hosts with no user namespaces at all.** Where
       AppArmor is what restricts them, `tartaros setup apparmor` (0.1.0-alpha.25). A
