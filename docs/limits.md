@@ -33,14 +33,14 @@ than you asked for.
   "Is a directory". An absent handoff name in a **nested** directory
   (`sub/.bashrc`, `pkg/.opencode`) and the git internals of a repository the
   agent **creates during the run** are held by the trust-handoff guard (Linux ≥ 5.9,
-  next release): a seccomp user-notification filter sends every syscall that
+  since 0.1.0-alpha.30): a seccomp user-notification filter sends every syscall that
   makes a name to the supervisor, which refuses one that matches the handoff set
   at any depth, the same patterns macOS writes as regexes, and performs every
   other itself on a thread carrying the run's Landlock ruleset. A repository
   the agent makes during the run gets `*.sample` hooks and a `.git/config` that
   holds only the keys `git init` and `git clone` write, checked before the guard
   writes it, so `git init`, `git clone` and `git commit` work there and
-  `core.fsmonitor`, `core.hooksPath` or a hook is refused (next release). What
+  `core.fsmonitor`, `core.hooksPath` or a hook is refused (since 0.1.0-alpha.32). What
   needs a key outside that set fails in such a repository: a partial clone
   (`--filter`), `sparse-checkout` where it turns on `extensions.worktreeConfig`,
   `git config` of anything else. A `.git` file (`gitdir:`) cannot be made, so
@@ -56,7 +56,7 @@ than you asked for.
   `--materialize`; a repository's missing `.git/hooks` or `.git/config` is held
   there too since 0.1.0-alpha.18 (an empty `hooks` directory and an empty
   read-only `config` are put in place before the carve and removed after the run). The home-handoff surface (shell rc, `.gitconfig`,
-  `.ripgreprc`, and, next release, what the session starts by itself at login:
+  `.ripgreprc`, and, since 0.1.0-alpha.30, what the session starts by itself at login:
   `.config/systemd/user`, `.local/share/systemd/user`, `.config/autostart`,
   `.config/environment.d`, `Library/LaunchAgents`) is protected **by default** since 0.1.0-alpha.7, as
   sandbox-runtime does; `--allow-home-handoff` lifts it for a dotfiles repo.
@@ -151,7 +151,7 @@ than you asked for.
   socket there stops resolving), and, when the policy grants no network at all, an
   empty network namespace (abstract unix sockets are per network namespace). These
   require CAP_SYS_ADMIN; a non-root user gets it by entering a user namespace first
-  (as bubblewrap does), and so, next release, does a root without it (a container's
+  (as bubblewrap does), and so, since 0.1.0-alpha.30, does a root without it (a container's
   default capability set), whose capabilities are dropped before exec as always. Where a host forbids
   unprivileged user namespaces (hardened Ubuntu with
   `apparmor_restrict_unprivileged_userns=1`, Debian/Arch with

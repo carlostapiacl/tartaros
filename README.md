@@ -264,7 +264,7 @@ Every flag, the TOML policy format and `explain` are documented in
 
 [opencode-any-sandbox](https://github.com/carlostapiacl/opencode-any-sandbox)
 runs every shell command the OpenCode V2 agent starts inside tartaros. Install
-tartaros as above, then in `~/.config/opencode/opencode.jsonc`:
+tartaros as above (the plugin needs 0.1.0-alpha.30 or later), then in `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 { "plugins": ["opencode-any-sandbox"] }
@@ -277,7 +277,7 @@ a plugin, a skill or a hook that runs later unconfined. OpenCode loads
 `.opencode/` and `opencode.json(c)` from the session's directory and every one
 above it, so a session in `pkg/` runs what `pkg/.opencode` holds. tartaros
 protects those names itself at any depth, present or not, in every run (they are
-in its trust-handoff set since the release after 0.1.0-alpha.28), like `.claude`
+in its trust-handoff set since 0.1.0-alpha.30), like `.claude`
 and `.codex`; a run with an older tartaros holds them only where the plugin names
 them. The plugin denies the
 `write` and `edit` tools the same paths. If tartaros is missing or fails its first
