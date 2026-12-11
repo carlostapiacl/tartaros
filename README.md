@@ -298,8 +298,12 @@ GOOSE_SANDBOX_STATUS_COMMAND: ["tartaros", "explain", "--json", "--write", "{cwd
 goose puts the working directory in `{cwd}` and expands `{readonly:--write-deny}`
 to one `--write-deny <path>` per path it protects: its own config and recipe
 directories, `.git/hooks` and `.git/config`. Before the first command it runs the
-status command and starts the session only if `confinement.active` is `true`; a
-launcher that fails stops the command instead of running it unconfined. The rest
+status command and starts the session only if `confinement.active` is `true` and
+`confinement.readonly` lists each of those paths with `"held": true`; a launcher
+that fails stops the command instead of running it unconfined. On Linux without
+user namespaces each path also carries a `note`, which goose shows: nothing new
+can be created in the working directory's root or in `.git` (`sudo tartaros setup
+apparmor` lifts it). The rest
 of the policy (network, read denies, a profile) goes in the same lists, for
 example `"--profile", "hostile-code"` before `"--"`.
 

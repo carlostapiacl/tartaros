@@ -1,7 +1,8 @@
 //! tartaros as goose's `GOOSE_SANDBOX_COMMAND` (see "Use with goose" in the
 //! README): the argv goose builds from the documented config, with `{cwd}` and
 //! `{readonly:--write-deny}` expanded, runs the shell confined, and the status
-//! command reports `confinement.active` for the same policy.
+//! command reports `confinement.active` and each protected path as held for the
+//! same policy, as goose checks them.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,6 +53,11 @@ fn goose_launcher_argv_confines_the_shell_and_reports_active() {
     let out = Command::new(BIN).args(&status).output().unwrap();
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("explain --json");
     assert_eq!(v["confinement"]["active"], true, "{}", String::from_utf8_lossy(&out.stdout));
+    // goose matches each of its own paths against `path` and requires `"held": true`.
+    for p in &readonly {
+        let entry = v["confinement"]["readonly"].as_array().and_then(|a| a.iter().find(|e| e["path"] == p.display().to_string()));
+        assert_eq!(entry.map(|e| &e["held"]), Some(&serde_json::Value::Bool(true)), "{} not reported held: {}", p.display(), v["confinement"]);
+    }
 
     let script = format!(
         "echo ok > inside.txt; echo x > .git/hooks/pre-commit; echo x > {}/config.yaml; echo reached",
