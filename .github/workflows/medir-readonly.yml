@@ -1,0 +1,40 @@
+name: medir-readonly
+# One-off measurement for goose#12805: are read-only subpaths inside a writable
+# workspace held, with and without unprivileged user namespaces? Uses the
+# published 0.1.0-alpha.32 binary, not a build. Runs only on this branch.
+on:
+  push:
+    branches: [medir/readonly-sin-userns]
+    paths: [".github/medir/**", ".github/workflows/medir-readonly.yml"]
+
+concurrency:
+  group: medir-readonly-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    name: userns ${{ matrix.userns }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        userns: [restricted, open]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: open unprivileged user namespaces
+        if: matrix.userns == 'open'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: host
+        run: sysctl kernel.apparmor_restrict_unprivileged_userns; unshare -Ur true && echo "userns: available" || echo "userns: refused"
+      - name: download tartaros 0.1.0-alpha.32
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.1.0-alpha.32 -p tartaros-linux-x64 -p SHA256SUMS -D /tmp/t
+          cd /tmp/t && grep ' tartaros-linux-x64$' SHA256SUMS | sha256sum -c && chmod +x tartaros-linux-x64
+      - name: measure
+        run: sh .github/medir/readonly.sh /tmp/t/tartaros-linux-x64
