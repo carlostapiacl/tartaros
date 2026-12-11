@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.33] — 2026-12-11
+
 ### Added
 
 - **`explain --json` lists each write deny under `confinement.readonly`** with
