@@ -38,6 +38,10 @@ jobs:
         run: cargo test -p tartaros-linux --lib
       - name: explain warns exactly when the run cannot create at a root
         run: cargo test -p tartaros-cli --test root_new_entries -- --nocapture
+      - name: explain --json reports each write deny held, with the carve's cost
+        env:
+          TARTAROS_EXPECT_CARVE: ${{ matrix.userns == 'restricted' }}
+        run: cargo test -p tartaros-cli --test explain_json explain_json_reports_each_write_deny -- --nocapture
       - name: probe root writes under --settings
         if: always()
         run: sh scripts/ci/probe-root-write.sh target/debug/tartaros

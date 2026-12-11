@@ -117,6 +117,16 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
     let (engine, abi) = ("seatbelt", None::<u32>);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let (engine, abi) = (backend_os(), None::<u32>);
+    // Each write deny, as given, with whether this run holds it and what holding
+    // it costs (goose#12805): a launcher that protects paths inside a writable
+    // workspace checks each one here instead of trusting `active` alone.
+    let readonly = p.fs_rules.iter().filter(|r| r.access == Access::Deny).map(|r| {
+        #[cfg(target_os = "linux")]
+        let note = tartaros_linux::write_deny_cost(p, &r.path);
+        #[cfg(not(target_os = "linux"))]
+        let note: Option<String> = None;
+        serde_json::json!({ "path": r.path.display().to_string(), "held": blocked.is_none(), "note": note })
+    }).collect::<Vec<_>>();
     serde_json::json!({
         "tartaros": env!("CARGO_PKG_VERSION"),
         "backend": backend_os(),
@@ -131,6 +141,7 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
             "landlock_abi": abi,
             "covers": "process-tree",
             "refused": blocked,
+            "readonly": readonly,
         },
         "profile": profile.map(|pr| pr.name()),
         "role": p.role,
