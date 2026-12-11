@@ -29,7 +29,9 @@ jobs:
         if: matrix.userns == 'open'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: host
-        run: sysctl kernel.apparmor_restrict_unprivileged_userns; unshare -Ur true && echo "userns: available" || echo "userns: refused"
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns
+          if unshare -Ur true; then echo "userns available"; else echo "userns refused"; fi
       - name: download tartaros 0.1.0-alpha.32
         env:
           GH_TOKEN: ${{ github.token }}
