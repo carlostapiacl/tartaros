@@ -5,6 +5,17 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **`explain --json` lists each write deny under `confinement.readonly`** with
+  `path` (as given), `held` and `note` (goose#12805). A launcher that protects
+  paths inside a writable workspace checks each of its own there instead of
+  trusting `active` alone. `note` says what holding the path costs: on Linux
+  without a mount namespace the carve holds it, and the note names the
+  directories in which nothing new can be created (a writable root with a deny
+  below it, a repository's `.git`). With the read-only bind mounts, and on
+  macOS, it is null. The `linux-userns` job checks both hosts.
+
 ## [0.1.0-alpha.32] — 2026-12-02
 
 The `v0.1.0-alpha.31` tag has no release: its linux-arm64 build failed the new

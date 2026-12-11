@@ -483,6 +483,42 @@ pub fn git_dirs_without_new_entries(policy: &Policy) -> Vec<PathBuf> {
         .collect()
 }
 
+/// What holding one write deny costs this run, for a launcher that reports it
+/// (`explain --json`, `confinement.readonly[].note`; goose#12805). Under the
+/// carve, the directories between the writable root and the deny are granted
+/// entry by entry, so nothing new can be created in them: that is the cost.
+/// None under the bind mounts, or when the deny lies outside every writable
+/// root (nothing around it was writable).
+#[cfg(target_os = "linux")]
+pub fn write_deny_cost(policy: &Policy, path: &std::path::Path) -> Option<String> {
+    use tartaros_core::resolve_best_effort;
+    if uses_bind_mounts(policy) {
+        return None;
+    }
+    let real = resolve_best_effort(path);
+    let roots: Vec<PathBuf> = policy.writable_roots.iter().map(|r| resolve_best_effort(r)).collect();
+    let root = roots.iter().filter(|r| real.starts_with(r) && real != **r).max_by_key(|r| r.as_os_str().len())?;
+    let grants = policy.linux_write_allowlist_except(&on_readonly_mount);
+    let mut withheld: Vec<PathBuf> = real
+        .ancestors()
+        .skip(1)
+        .take_while(|a| a.starts_with(root))
+        .filter(|a| a.is_dir() && !grants.iter().any(|g| a.starts_with(g)))
+        .map(|a| a.to_path_buf())
+        .collect();
+    if withheld.is_empty() {
+        return None;
+    }
+    withheld.reverse();
+    let because = if namespace::mount_ns_capable() {
+        carve_because(policy)
+    } else {
+        "this host gives no mount namespace for a read-only bind".into()
+    };
+    let dirs = withheld.iter().map(|d| d.display().to_string()).collect::<Vec<_>>().join(", ");
+    Some(format!("nothing new can be created in {dirs} ({because}); existing entries there stay writable"))
+}
+
 /// Why the run uses the carve instead of the bind mounts (for a warning).
 #[cfg(target_os = "linux")]
 pub fn carve_reason(policy: &Policy) -> String {

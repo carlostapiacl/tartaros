@@ -82,3 +82,48 @@ fn allow_nested_handoff_turns_the_guard_off_by_flag_or_by_file() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// `confinement.readonly`: each write deny, as given, with whether this run holds
+/// it and what holding it costs (goose#12805). A launcher matches its own paths
+/// against `path`, so the path comes back exactly as passed. Where Linux has no
+/// mount namespace the carve holds it, and the note names the writable root in
+/// which nothing new can be created; with the bind mounts, or on macOS, there is
+/// no cost to report.
+#[test]
+fn explain_json_reports_each_write_deny_as_held_with_its_cost() {
+    let dir = std::env::temp_dir().join(format!("tartaros-readonly-held-{}", std::process::id()));
+    let hooks = dir.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let absent = dir.join("not-yet/deep");
+    let out = Command::new(BIN)
+        .args(["explain", "--json", "--write"])
+        .arg(&dir)
+        .arg("--write-deny")
+        .arg(&hooks)
+        .arg("--write-deny")
+        .arg(&absent)
+        .output()
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {}", String::from_utf8_lossy(&out.stderr)));
+    let c = &v["confinement"];
+    eprintln!("{}", serde_json::to_string_pretty(c).unwrap());
+    // linux-userns.yml says which strategy its host gets: the carve where user
+    // namespaces are restricted, the bind mounts where they are open.
+    let expect_cost = std::env::var("TARTAROS_EXPECT_CARVE").ok().map(|v| v == "true");
+    let readonly = c["readonly"].as_array().unwrap_or_else(|| panic!("no readonly: {c}"));
+    for want in [&hooks, &absent] {
+        let entry = readonly.iter().find(|e| e["path"] == want.display().to_string()).unwrap_or_else(|| panic!("{} missing: {c}", want.display()));
+        assert_eq!(entry["held"], c["active"], "{entry}");
+        if let Some(cost) = expect_cost {
+            assert_eq!(entry["note"].is_string(), cost, "TARTAROS_EXPECT_CARVE={cost}: {entry}");
+        }
+        match entry["note"].as_str() {
+            None => assert!(entry["note"].is_null(), "{entry}"),
+            Some(note) => {
+                assert!(cfg!(target_os = "linux"), "only the Linux carve has a cost: {note}");
+                assert!(note.starts_with("nothing new can be created in ") && note.contains("tartaros-readonly-held"), "{note}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
