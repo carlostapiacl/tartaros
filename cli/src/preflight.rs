@@ -12,12 +12,14 @@ use tartaros_core::{Network, Policy};
 /// The first reason `run` would refuse this policy on this host, or `None`.
 /// Reads only: starts nothing, creates nothing.
 pub(crate) fn refusal(p: &Policy, logs: &[&LogSpec], snapshot: bool) -> Option<String> {
-    backend(p)
-        .or_else(|| crate::ssh::preflight(p).map(|r| format!("SSH: {r}")))
+    // In the order `run` meets them: its own checks first, the backend's
+    // validation last (it runs where the backend starts the command).
+    crate::ssh::preflight(p).map(|r| format!("SSH: {r}"))
         .or_else(|| egress(p))
         .or_else(|| logs.iter().find_map(|l| log_path(&l.path)))
         .or_else(|| if snapshot { snapshot_store(p) } else { None })
         .or_else(|| exposed(p))
+        .or_else(|| backend(p))
 }
 
 /// The backend's own validation and what this host lacks.
