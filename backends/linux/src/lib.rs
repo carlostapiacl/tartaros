@@ -110,8 +110,8 @@ impl Backend for LandlockBackend {
         }
         policy.check_symlinked_roots().map_err(|reason| PolicyError { reason })?;
         policy.check_handoff_exempt().map_err(|reason| PolicyError { reason })?;
-        // TartarOS can always express the rest of the policy by restructuring.
-        let _allow = policy.linux_write_allowlist();
+        // TartarOS can always express the rest of the policy by restructuring
+        // (the carve, built when the run is planned).
         Ok(())
     }
 
@@ -317,13 +317,13 @@ fn spawn_confined(
 /// workspace is granted wholesale and these are bound read-only (option B:
 /// existing paths only — the working tree is never materialized/touched).
 #[cfg(target_os = "linux")]
-fn robind_targets(policy: &Policy) -> Option<BindPlan> {
+fn robind_targets(policy: &Policy, handoff: &[tartaros_core::FsRule]) -> Option<BindPlan> {
     // Need a mount namespace: real root has it; otherwise a user namespace can
     // grant it (unless the host blocks unprivileged userns, e.g. AppArmor). The
     // probe forks, so only call it when there is actually something to protect.
     let mut paths: Vec<PathBuf> = Vec::new();
-    for r in policy.trust_handoff_rules() {
-        paths.push(r.path);
+    for r in handoff {
+        paths.push(r.path.clone());
     }
     for r in policy.fs_rules.iter().filter(|r| r.access == tartaros_core::Access::Deny) {
         paths.push(r.path.clone());
@@ -346,7 +346,7 @@ fn robind_targets(policy: &Policy) -> Option<BindPlan> {
     }
     // Same for a handoff name that is a symlink resolving nowhere: only the carve,
     // which withholds the link's parent, keeps the link from being replaced.
-    if !policy.unresolvable_handoff_links().is_empty() {
+    if !Policy::unresolvable_links_in(handoff).is_empty() {
         return None;
     }
     // Nothing to protect, or no way to create a mount namespace on this host: fall
@@ -432,24 +432,41 @@ pub struct RootWithoutNewEntries {
 /// exactly what the run will do.
 #[cfg(target_os = "linux")]
 pub fn roots_without_new_entries(policy: &Policy) -> Vec<RootWithoutNewEntries> {
+    new_entry_limits(policy).0
+}
+
+/// The `.git` directories, directly in a writable root, in which the run cannot
+/// create new entries: under the carve, `.git` is withheld because its hooks and
+/// config are denied, so git cannot write `index.lock` and every `git add` or
+/// `git commit` fails. Empty under the bind-mount strategy.
+#[cfg(target_os = "linux")]
+pub fn git_dirs_without_new_entries(policy: &Policy) -> Vec<PathBuf> {
+    new_entry_limits(policy).1
+}
+
+/// [`roots_without_new_entries`] and [`git_dirs_without_new_entries`] at once,
+/// from one walk of the tree and one carve.
+#[cfg(target_os = "linux")]
+pub fn new_entry_limits(policy: &Policy) -> (Vec<RootWithoutNewEntries>, Vec<PathBuf>) {
     use tartaros_core::resolve_best_effort;
-    if uses_bind_mounts(policy) {
-        return Vec::new();
+    let handoff = policy.trust_handoff_rules();
+    if robind_targets(policy, &handoff).is_some() {
+        return (Vec::new(), Vec::new());
     }
-    let grants = policy.linux_write_allowlist_except(&on_readonly_mount);
+    let grants = policy.linux_write_allowlist_from(&handoff, &on_readonly_mount);
     let because = carve_because(policy);
     let denied: Vec<PathBuf> = policy
         .fs_rules
         .iter()
         .filter(|r| r.access == tartaros_core::Access::Deny)
         .map(|r| resolve_best_effort(&r.path))
-        .chain(policy.trust_handoff_rules().into_iter().map(|r| resolve_best_effort(&r.path)).filter(|p| p.exists()))
+        .chain(handoff.iter().map(|r| resolve_best_effort(&r.path)).filter(|p| p.exists()))
         .filter(|p| !on_readonly_mount(p))
         .collect();
-    let mut out = Vec::new();
+    let mut roots = Vec::new();
     for root in &policy.writable_roots {
         let r = resolve_best_effort(root);
-        if !r.is_dir() || grants.iter().any(|g| *g == r) {
+        if !r.is_dir() || grants.contains(&r) {
             continue;
         }
         let mut denies: Vec<PathBuf> = denied.iter().filter(|d| d.starts_with(&r) && **d != r).cloned().collect();
@@ -460,27 +477,19 @@ pub fn roots_without_new_entries(policy: &Policy) -> Vec<RootWithoutNewEntries> 
         }
         denies.sort();
         denies.dedup();
-        out.push(RootWithoutNewEntries { root: root.clone(), denies, because: because.clone() });
+        roots.push(RootWithoutNewEntries { root: root.clone(), denies, because: because.clone() });
     }
-    out
-}
-
-/// The `.git` directories, directly in a writable root, in which the run cannot
-/// create new entries: under the carve, `.git` is withheld because its hooks and
-/// config are denied, so git cannot write `index.lock` and every `git add` or
-/// `git commit` fails. Empty under the bind-mount strategy.
-#[cfg(target_os = "linux")]
-pub fn git_dirs_without_new_entries(policy: &Policy) -> Vec<PathBuf> {
-    if uses_bind_mounts(policy) || !policy.trust_handoff_on() {
-        return Vec::new();
-    }
-    let grants = policy.linux_write_allowlist_except(&on_readonly_mount);
-    policy
-        .writable_roots
-        .iter()
-        .map(|r| tartaros_core::resolve_best_effort(r).join(".git"))
-        .filter(|g| g.is_dir() && !grants.iter().any(|w| w == g))
-        .collect()
+    let gits = if policy.trust_handoff_on() {
+        policy
+            .writable_roots
+            .iter()
+            .map(|r| resolve_best_effort(r).join(".git"))
+            .filter(|g| g.is_dir() && !grants.iter().any(|w| w == g))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    (roots, gits)
 }
 
 /// What holding one write deny costs this run, for a launcher that reports it
@@ -492,13 +501,14 @@ pub fn git_dirs_without_new_entries(policy: &Policy) -> Vec<PathBuf> {
 #[cfg(target_os = "linux")]
 pub fn write_deny_cost(policy: &Policy, path: &std::path::Path) -> Option<String> {
     use tartaros_core::resolve_best_effort;
-    if uses_bind_mounts(policy) {
+    let handoff = policy.trust_handoff_rules();
+    if robind_targets(policy, &handoff).is_some() {
         return None;
     }
     let real = resolve_best_effort(path);
     let roots: Vec<PathBuf> = policy.writable_roots.iter().map(|r| resolve_best_effort(r)).collect();
     let root = roots.iter().filter(|r| real.starts_with(r) && real != **r).max_by_key(|r| r.as_os_str().len())?;
-    let grants = policy.linux_write_allowlist_except(&on_readonly_mount);
+    let grants = policy.linux_write_allowlist_from(&handoff, &on_readonly_mount);
     let mut withheld: Vec<PathBuf> = real
         .ancestors()
         .skip(1)
@@ -601,11 +611,12 @@ pub fn handoff_guard_denies(policy: &Policy, path: &std::path::Path) -> Option<S
 #[cfg(target_os = "linux")]
 pub fn carve_denies_write(policy: &Policy, path: &std::path::Path) -> Option<String> {
     use tartaros_core::resolve_best_effort;
-    if uses_bind_mounts(policy) {
+    let handoff = policy.trust_handoff_rules();
+    if robind_targets(policy, &handoff).is_some() {
         return None;
     }
     let real = resolve_best_effort(path);
-    let grants = policy.linux_write_allowlist_except(&on_readonly_mount);
+    let grants = policy.linux_write_allowlist_from(&handoff, &on_readonly_mount);
     if grants.iter().any(|g| real.starts_with(g)) {
         return None;
     }
@@ -714,11 +725,11 @@ fn held_if_absent(policy: &Policy, p: &std::path::Path) -> bool {
 /// this: `mkdir .git/hooks && echo x > .git/hooks/h` succeeded, `--materialize`
 /// included. Never through a symlinked component; fails closed.
 #[cfg(target_os = "linux")]
-fn create_git_placeholders(policy: &Policy) -> Result<Placeholders, String> {
+fn create_git_placeholders(policy: &Policy, handoff: &[tartaros_core::FsRule]) -> Result<Placeholders, String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let roots: Vec<PathBuf> = policy.writable_roots.iter().map(|r| tartaros_core::resolve_best_effort(r)).collect();
     let mut made = Placeholders::default();
-    for rule in policy.trust_handoff_rules() {
+    for rule in handoff {
         let p = tartaros_core::resolve_best_effort(&rule.path);
         let Some(dir) = p.parent() else { continue };
         // In `.git` itself, or in a linked worktree's `.git/worktrees/<name>/`.
@@ -757,11 +768,11 @@ fn create_git_placeholders(policy: &Policy) -> Result<Placeholders, String> {
 /// root: an empty 0444 file at its first missing component. Never through a
 /// symlinked component (it could point anywhere), created O_EXCL. Fails closed.
 #[cfg(target_os = "linux")]
-fn create_placeholders(policy: &Policy, absent_denies: &[PathBuf]) -> Result<(Placeholders, Vec<PathBuf>), String> {
+fn create_placeholders(policy: &Policy, handoff: &[tartaros_core::FsRule], absent_denies: &[PathBuf]) -> Result<(Placeholders, Vec<PathBuf>), String> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let roots: Vec<PathBuf> = policy.writable_roots.iter().map(|r| tartaros_core::resolve_best_effort(r)).collect();
     let mut firsts: Vec<PathBuf> = Vec::new();
-    for rule in policy.trust_handoff_rules() {
+    for rule in handoff {
         let mut p = rule.path.clone();
         if std::fs::symlink_metadata(&p).is_ok() {
             continue;
@@ -1086,7 +1097,7 @@ pub fn private_netns_available() -> bool {
 /// limitation.
 #[cfg(target_os = "linux")]
 pub fn uses_bind_mounts(policy: &Policy) -> bool {
-    robind_targets(policy).is_some()
+    robind_targets(policy, &policy.trust_handoff_rules()).is_some()
 }
 
 #[cfg(target_os = "linux")]
@@ -1305,7 +1316,11 @@ fn confined_command(
     // `never_writes = ["app/.git/index.lock"]` could not create `app/ok.txt` in
     // its own territory. One list, decided once: a deny that appears between the
     // decision and the placeholder is bound as it then is (create_placeholders).
-    let bind_plan = robind_targets(policy);
+    // The trust-handoff rules, walked once for this plan: the strategy, the git
+    // placeholders, the carve and the absent-path placeholders all read them. A
+    // new plan (a protected path vanished) walks the tree again, as it is then.
+    let handoff = policy.trust_handoff_rules();
+    let bind_plan = robind_targets(policy, &handoff);
     let use_bind_mounts = bind_plan.is_some();
     let (robind_paths, absent_denies) = match bind_plan {
         Some(BindPlan { existing, absent }) => (existing, absent),
@@ -1314,8 +1329,11 @@ fn confined_command(
 
     // The carve needs the git internals to exist to deny them (see
     // create_git_placeholders); made before the carve reads the tree.
-    let mut git_placeholders = if use_bind_mounts || ns_capable { Placeholders::default() } else { create_git_placeholders(policy).map_err(err)? };
+    let mut git_placeholders = if use_bind_mounts || ns_capable { Placeholders::default() } else { create_git_placeholders(policy, &handoff).map_err(err)? };
     // Write grant: whole roots when bind mounts protect the handoff; else the carve.
+    // The carve reads the tree as it is after those placeholders, walked again:
+    // one can make a link resolve that was dangling, and a handoff path made
+    // since the plan began is carved out too (as before the walk was shared).
     let write_grants: Vec<PathBuf> = if use_bind_mounts {
         policy.writable_roots.clone()
     } else {
@@ -1327,7 +1345,7 @@ fn confined_command(
     // neither create the path nor a symlink in its place. sandbox-runtime does the
     // same with /dev/null. The files are removed when the run ends. Created after
     // the carve above, which must not see them as existing denies.
-    let (placeholders, appeared) = if ns_capable { create_placeholders(policy, &absent_denies).map_err(err)? } else { (Placeholders::default(), Vec::new()) };
+    let (placeholders, appeared) = if ns_capable { create_placeholders(policy, &handoff, &absent_denies).map_err(err)? } else { (Placeholders::default(), Vec::new()) };
     // A deny that appeared meanwhile is bound as it is.
     let robind_paths: Vec<PathBuf> = robind_paths.into_iter().chain(appeared).collect();
     let plan = if ns_capable {

@@ -5,6 +5,45 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Starting a run on a large workspace no longer takes minutes.** The
+  trust-handoff walk made a deny rule for every handoff name in every directory
+  (two dozen per directory, hundreds of thousands in a large tree), present or
+  not, and on Linux a run computed that set nine to fourteen times and resolved
+  each rule component by component. Every backend then dropped the absent
+  nested ones: the carve, the read-only binds, the Windows ACLs and the microVM
+  shares hold only what exists, and placeholders go only at a writable root and
+  in a repository. A name made later in a subdirectory is refused by name when
+  it is made (the Linux guard, the macOS patterns), as before.
+  - The walk now makes those rules only where a backend holds an absent path (a
+    writable root, a git repository's directory) and for every handoff path that
+    exists, at any depth. A test checks that every rule of the previous walk a
+    backend reads is still there, on a tree with dangling and cyclic links,
+    `.git` pointers and symlinks, submodules, worktrees, exempt and scratch
+    directories and an unreadable directory.
+  - It reads each directory once and takes each entry's type from the listing,
+    instead of a `stat` per entry and per handoff name, and leaves out the rules
+    in `--handoff-exempt` and `--handoff-scratch` directories as it goes,
+    instead of resolving every rule afterwards (with one exemption that filter
+    was ten times the walk).
+  - On a large tree the walk reads directories on up to 8 threads, after the
+    first 256 on the calling one (a project tree never starts a thread).
+    `TARTAROS_WALK_THREADS` sets the number: 1 on a spinning disk.
+  - On Linux a run walks the tree twice with the read-only binds (the start-up
+    warning, then the plan) and three times with the carve, which reads the
+    tree again after the git placeholders, instead of nine to fourteen times
+    (`linux_write_allowlist_from`, `unresolvable_links_in`,
+    `new_entry_limits`); `validate` no longer builds a carve it did not use.
+  - A handoff name listed in another case (`.GIT`, `.VSCode`), or in a
+    directory with a name outside ASCII (Unicode case folding: U+212A is `k`),
+    is asked of the filesystem, which on NTFS, APFS or an ext4 casefold
+    directory opens it under the handoff name.
+  - Measured on an SSD (macOS), on a workspace of 10,000 directories: 232,373
+    rules before, 27 now. With one exemption the set took 28–34 s and now
+    0.15–0.3 s; the Linux carve built from it, 22 s, now under 1 s. A tree of
+    60,000 directories: about 1.4–3.5 s on 4–8 threads.
+
 ## [0.1.0-alpha.34] — 2026-12-13
 
 ### Fixed
