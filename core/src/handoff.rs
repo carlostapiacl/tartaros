@@ -409,7 +409,10 @@ impl Out<'_> {
 /// (is it there, is it a symlink, a directory) is answered from the listing
 /// instead of a system call per name, and per entry from its directory-entry
 /// type instead of a `stat`.
-struct Listing<'a>(Option<(std::collections::HashMap<std::ffi::OsString, Option<std::fs::FileType>>, Vec<&'a str>)>);
+/// Each entry's type, by name (None: not read).
+type Entries = std::collections::HashMap<std::ffi::OsString, Option<std::fs::FileType>>;
+
+struct Listing<'a>(Option<(Entries, Vec<&'a str>)>);
 
 impl<'a> Listing<'a> {
     /// `firsts`: the names the walk will ask about. One listed in another case
