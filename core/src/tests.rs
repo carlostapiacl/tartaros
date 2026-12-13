@@ -1413,7 +1413,7 @@ fn the_walk_keeps_every_rule_of_alpha34_that_a_backend_reads() {
     fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
 
     let mut p = Policy {
-        writable_roots: vec![ws.clone(), base.join("scratch"), base.join("ws/../ws/src"), ws.join(".git/objects/scr")],
+        writable_roots: vec![ws.clone(), base.join("scratch"), base.join("ws/../ws/src"), ws.join(".git/objects/scr"), ws.join(".git/../home-ish")],
         ..Default::default()
     };
     let mut cases = 0;

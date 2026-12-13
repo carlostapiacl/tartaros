@@ -542,8 +542,11 @@ fn visit(d: &Dir, names: &[&str], home: bool, firsts: &[&str], out: &mut Out, be
     let home_names: &[&str] = if home { HANDOFF_HOME_NAMES } else { &[] };
     // Where an absent name gets a rule: a writable root, a repository's
     // directory, and anything inside a `.git` (a root named in one), whose
-    // absent paths the Linux placeholders hold.
-    let holds_absent = depth == 0 || git.is_some() || listing.get(std::ffi::OsStr::new(".git")).is_some() || real.components().any(|c| c.as_os_str() == ".git");
+    // absent paths the Linux placeholders hold. Inside one as resolved or as
+    // spelled (a root given as `w/.git/..`): the placeholders read the
+    // spelling.
+    let in_dotgit = |p: &Path| p.components().any(|c| c.as_os_str() == ".git");
+    let holds_absent = depth == 0 || git.is_some() || listing.get(std::ffi::OsStr::new(".git")).is_some() || in_dotgit(real) || in_dotgit(dir);
     for name in names.iter().chain(home_names) {
         let mut comps = Path::new(name).components();
         let Some(first) = comps.next() else { continue };
