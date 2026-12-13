@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.35] — 2026-12-13
+
 ### Fixed
 
 - **Starting a run on a large workspace no longer takes minutes.** The
