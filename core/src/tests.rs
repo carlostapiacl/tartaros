@@ -1379,6 +1379,9 @@ fn the_walk_keeps_every_rule_of_alpha34_that_a_backend_reads() {
         // filesystem (APFS here, NTFS, an ext4 casefold directory).
         "ws/src/caps/.VSCode",
         "ws/caps-repo/.GIT/hooks",
+        // A name that only Unicode case folding maps onto a handoff name
+        // (U+212A KELVIN SIGN folds to `k`): `.husky` on APFS and NTFS.
+        "ws/src/kelvin/.hus\u{212A}y",
         // A writable root named inside a `.git`, with a directory in it.
         "ws/.git/objects/scr/sub",
     ] {
@@ -1405,6 +1408,7 @@ fn the_walk_keeps_every_rule_of_alpha34_that_a_backend_reads() {
     fs::write(ws.join("src/caps/.VSCode/tasks.json"), "{}").unwrap();
     fs::write(ws.join("src/caps/.MCP.json"), "{}").unwrap();
     fs::write(ws.join("caps-repo/.GIT/config"), "").unwrap();
+    fs::write(ws.join("src/kelvin/.hus\u{212A}y/pre-commit"), "").unwrap();
     // A directory the walk cannot list.
     fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
 

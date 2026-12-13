@@ -338,7 +338,13 @@ pub(crate) fn expand_root_with(root: &Path, names: &[&str], home: bool, open: &[
             (rules, seen)
         };
         let done: Vec<(Vec<FsRule>, Vec<PathBuf>)> = std::thread::scope(|scope| {
-            let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            // As many as the system gives: a thread it refuses (a process
+            // limit) leaves the work to the others, and with none at all the
+            // calling thread does it.
+            let workers: Vec<_> = (0..threads).map_while(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
+            if workers.is_empty() {
+                return vec![work()];
+            }
             workers.into_iter().map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
         });
         for (rules, more_seen) in done {
@@ -412,7 +418,9 @@ impl Out<'_> {
 /// Each entry's type, by name (None: not read).
 type Entries = std::collections::HashMap<std::ffi::OsString, Option<std::fs::FileType>>;
 
-struct Listing<'a>(Option<(Entries, Vec<&'a str>)>);
+/// The entries, the asked-about names listed only in another case, and
+/// whether a name has a byte outside ASCII.
+struct Listing<'a>(Option<(Entries, Vec<&'a str>, bool)>);
 
 impl<'a> Listing<'a> {
     /// `firsts`: the names the walk will ask about. One listed in another case
@@ -421,9 +429,11 @@ impl<'a> Listing<'a> {
         let Ok(entries) = std::fs::read_dir(dir) else { return Listing(None) };
         let mut map = std::collections::HashMap::new();
         let mut other_case: Vec<&'a str> = Vec::new();
+        let mut unicode = false;
         for entry in entries.flatten() {
             let name = entry.file_name();
             let b = name.as_encoded_bytes();
+            unicode |= !b.is_ascii();
             for f in firsts {
                 let fb = f.as_bytes();
                 if b.len() == fb.len() && b[0].eq_ignore_ascii_case(&fb[0]) && b != fb && b.eq_ignore_ascii_case(fb) {
@@ -432,7 +442,7 @@ impl<'a> Listing<'a> {
             }
             map.insert(name, entry.file_type().ok());
         }
-        Listing(Some((map, other_case)))
+        Listing(Some((map, other_case, unicode)))
     }
 
     /// The type of `name` here, or None when it is not here. Unknown (the
@@ -440,12 +450,15 @@ impl<'a> Listing<'a> {
     /// `Some(None)`: ask the filesystem. So is a name listed only in another
     /// case (`.GIT`, `.VSCode`): on a case-insensitive filesystem (NTFS, APFS,
     /// an ext4 casefold directory) `dir/.git` opens it, and only the filesystem
-    /// can say whether it does here.
+    /// can say whether it does here. In a directory with a name outside ASCII
+    /// every name not listed as asked is asked of the filesystem: Unicode case
+    /// folding maps some of those onto ASCII (U+212A KELVIN SIGN is `k`, U+017F
+    /// LONG S is `s` on NTFS), which a byte comparison cannot see.
     fn get(&self, name: &std::ffi::OsStr) -> Option<Option<std::fs::FileType>> {
         match &self.0 {
-            Some((map, other_case)) => match map.get(name) {
+            Some((map, other_case, unicode)) => match map.get(name) {
                 Some(t) => Some(*t),
-                None if other_case.iter().any(|f| name == std::ffi::OsStr::new(f)) => Some(None),
+                None if *unicode || other_case.iter().any(|f| name == std::ffi::OsStr::new(f)) => Some(None),
                 None => None,
             },
             None => Some(None),
@@ -566,7 +579,7 @@ fn visit(d: &Dir, names: &[&str], home: bool, firsts: &[&str], out: &mut Out, be
         }
     }
 
-    let Listing(Some((entries, _))) = listing else { return };
+    let Listing(Some((entries, _, _))) = listing else { return };
     for (name, t) in entries {
         let Some(t) = t else { continue };
         // Do not follow symlinks (a symlink could point outside the root).

@@ -21,7 +21,6 @@ use crate::handoff::expand_root;
 use crate::handoff::glob_matches;
 use crate::handoff::read_gitdir_pointer;
 use crate::paths::resolve_best_effort;
-use crate::paths::may_exist;
 use crate::handoff::root_inside_handoff_surface;
 use crate::handoff::unresolvable_link;
 
@@ -69,9 +68,7 @@ impl Policy {
             .filter(|r| r.access == Access::Deny)
             .map(|r| resolve_best_effort(&r.path))
             .collect();
-        // Most rules name a handoff file absent from a nested directory: one
-        // `lstat` drops those before the costly resolve (`may_exist`).
-        let mut denied: Vec<PathBuf> = handoff.iter().map(|r| r.path.clone()).filter(|p| may_exist(p)).collect();
+        let mut denied: Vec<PathBuf> = handoff.iter().map(|r| r.path.clone()).collect();
         // Landlock protects by inode: a path that does not exist cannot be
         // carved out of an allow (and an absent name can still be created inside
         // a granted dir). So on Linux we only carve denies that EXIST; absent

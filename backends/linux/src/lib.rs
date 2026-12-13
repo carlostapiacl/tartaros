@@ -322,9 +322,7 @@ fn robind_targets(policy: &Policy, handoff: &[tartaros_core::FsRule]) -> Option<
     // grant it (unless the host blocks unprivileged userns, e.g. AppArmor). The
     // probe forks, so only call it when there is actually something to protect.
     let mut paths: Vec<PathBuf> = Vec::new();
-    // Most handoff rules name an absent nested file: one `lstat` drops those
-    // before the resolve below (`may_exist`).
-    for r in handoff.iter().filter(|r| tartaros_core::may_exist(&r.path)) {
+    for r in handoff {
         paths.push(r.path.clone());
     }
     for r in policy.fs_rules.iter().filter(|r| r.access == tartaros_core::Access::Deny) {
@@ -462,7 +460,7 @@ pub fn new_entry_limits(policy: &Policy) -> (Vec<RootWithoutNewEntries>, Vec<Pat
         .iter()
         .filter(|r| r.access == tartaros_core::Access::Deny)
         .map(|r| resolve_best_effort(&r.path))
-        .chain(handoff.iter().filter(|r| tartaros_core::may_exist(&r.path)).map(|r| resolve_best_effort(&r.path)).filter(|p| p.exists()))
+        .chain(handoff.iter().map(|r| resolve_best_effort(&r.path)).filter(|p| p.exists()))
         .filter(|p| !on_readonly_mount(p))
         .collect();
     let mut roots = Vec::new();
@@ -731,11 +729,7 @@ fn create_git_placeholders(policy: &Policy, handoff: &[tartaros_core::FsRule]) -
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let roots: Vec<PathBuf> = policy.writable_roots.iter().map(|r| tartaros_core::resolve_best_effort(r)).collect();
     let mut made = Placeholders::default();
-    // Only a git name is made here. A rule whose name is none of them resolves
-    // to one only through a link at its end, which `lstat` sees: the rest, the
-    // absent nested names, skip the resolve.
-    let git_name = |p: &std::path::Path| p.file_name().is_some_and(|n| ["hooks", "config", "config.worktree", "commondir"].iter().any(|g| n == *g));
-    for rule in handoff.iter().filter(|r| git_name(&r.path) || std::fs::symlink_metadata(&r.path).is_ok()) {
+    for rule in handoff {
         let p = tartaros_core::resolve_best_effort(&rule.path);
         let Some(dir) = p.parent() else { continue };
         // In `.git` itself, or in a linked worktree's `.git/worktrees/<name>/`.
@@ -778,35 +772,12 @@ fn create_placeholders(policy: &Policy, handoff: &[tartaros_core::FsRule], absen
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let roots: Vec<PathBuf> = policy.writable_roots.iter().map(|r| tartaros_core::resolve_best_effort(r)).collect();
     let mut firsts: Vec<PathBuf> = Vec::new();
-    // Whether a root's child is there, asked once per child: the rules below a
-    // root share a handful of them.
-    let mut child_there: std::collections::HashMap<PathBuf, bool> = std::collections::HashMap::new();
     for rule in handoff {
-        let in_git = rule.path.components().any(|c| c.as_os_str() == ".git");
-        // Below, a placeholder goes only where the first missing component sits
-        // directly in a root. That component is `<root>/<next name>` or nothing:
-        // when that child exists and the rule names something below it, the rule
-        // cannot get one, and is skipped without asking the filesystem about it.
-        // Every nested name in every directory is such a rule.
-        if !in_git {
-            let possible = roots.iter().any(|r| {
-                let Ok(rest) = rule.path.strip_prefix(r) else { return false };
-                let mut comps = rest.components();
-                let Some(next) = comps.next() else { return false };
-                if comps.next().is_none() {
-                    return true;
-                }
-                let child = r.join(next);
-                !*child_there.entry(child).or_insert_with_key(|c| std::fs::symlink_metadata(c).is_ok())
-            });
-            if !possible {
-                continue;
-            }
-        }
         let mut p = rule.path.clone();
         if std::fs::symlink_metadata(&p).is_ok() {
             continue;
         }
+        let in_git = p.components().any(|c| c.as_os_str() == ".git");
         while let Some(parent) = p.parent() {
             if std::fs::symlink_metadata(parent).is_ok() {
                 break;
@@ -1360,10 +1331,13 @@ fn confined_command(
     // create_git_placeholders); made before the carve reads the tree.
     let mut git_placeholders = if use_bind_mounts || ns_capable { Placeholders::default() } else { create_git_placeholders(policy, &handoff).map_err(err)? };
     // Write grant: whole roots when bind mounts protect the handoff; else the carve.
+    // The carve reads the tree as it is after those placeholders, walked again:
+    // one can make a link resolve that was dangling, and a handoff path made
+    // since the plan began is carved out too (as before the walk was shared).
     let write_grants: Vec<PathBuf> = if use_bind_mounts {
         policy.writable_roots.clone()
     } else {
-        policy.linux_write_allowlist_from(&handoff, &on_readonly_mount)
+        policy.linux_write_allowlist_except(&on_readonly_mount)
     };
     // Absent handoff paths: with a mount namespace, an empty read-only file is
     // put at the first missing component of each (`.git/hooks`, `.mcp.json`,

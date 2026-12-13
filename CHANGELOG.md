@@ -30,11 +30,15 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   - On a large tree the walk reads directories on up to 8 threads, after the
     first 256 on the calling one (a project tree never starts a thread).
     `TARTAROS_WALK_THREADS` sets the number: 1 on a spinning disk.
-  - On Linux a run walks the tree twice (the start-up warning, then the plan)
-    instead of nine to fourteen times (`linux_write_allowlist_from`,
-    `unresolvable_links_in`, `new_entry_limits`); `validate` no longer builds a
-    carve it did not use. A step that keeps only existing paths drops absent
-    ones with one `lstat` before resolving them (`may_exist`).
+  - On Linux a run walks the tree twice with the read-only binds (the start-up
+    warning, then the plan) and three times with the carve, which reads the
+    tree again after the git placeholders, instead of nine to fourteen times
+    (`linux_write_allowlist_from`, `unresolvable_links_in`,
+    `new_entry_limits`); `validate` no longer builds a carve it did not use.
+  - A handoff name listed in another case (`.GIT`, `.VSCode`), or in a
+    directory with a name outside ASCII (Unicode case folding: U+212A is `k`),
+    is asked of the filesystem, which on NTFS, APFS or an ext4 casefold
+    directory opens it under the handoff name.
   - Measured on an SSD (macOS), on a workspace of 10,000 directories: 232,373
     rules before, 27 now. With one exemption the set took 28–34 s and now
     0.15–0.3 s; the Linux carve built from it, 22 s, now under 1 s. A tree of
