@@ -271,11 +271,16 @@ pub(crate) fn expand_root_with(root: &Path, names: &[&str], home: bool, open: &[
     if is_open(&real, open) {
         return;
     }
+    // The first component of every name the walk asks a listing about.
+    let home_names: &[&str] = if home { HANDOFF_HOME_NAMES } else { &[] };
+    let mut firsts: Vec<&str> = names.iter().chain(home_names).map(|n| n.split('/').next().unwrap_or(n)).chain([".git"]).filter(|f| !f.is_empty()).collect();
+    firsts.sort_unstable();
+    firsts.dedup();
     let mut seen: Vec<PathBuf> = Vec::new();
     let mut stack: Vec<Dir> = vec![Dir { path: root.to_path_buf(), real, depth: 0 }];
     let mut alone = 0;
     while let Some(d) = stack.pop() {
-        visit(&d, names, home, &mut Out { open, rules: out }, &mut stack, &mut seen);
+        visit(&d, names, home, &firsts, &mut Out { open, rules: out }, &mut stack, &mut seen);
         alone += 1;
         if alone >= WALK_ALONE && threads > 1 && stack.len() > 1 {
             break;
@@ -305,7 +310,7 @@ pub(crate) fn expand_root_with(root: &Path, names: &[&str], home: bool, open: &[
                 // that will never be done: mark it done, wake them, then go on
                 // panicking (the scope re-raises it).
                 let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    visit(&d, names, home, &mut Out { open, rules: &mut rules }, &mut below, &mut seen)
+                    visit(&d, names, home, &firsts, &mut Out { open, rules: &mut rules }, &mut below, &mut seen)
                 }));
                 let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
                 if let Err(panic) = read {
@@ -404,24 +409,42 @@ impl Out<'_> {
 /// (is it there, is it a symlink, a directory) is answered from the listing
 /// instead of a system call per name, and per entry from its directory-entry
 /// type instead of a `stat`.
-struct Listing(Option<std::collections::HashMap<std::ffi::OsString, Option<std::fs::FileType>>>);
+struct Listing<'a>(Option<(std::collections::HashMap<std::ffi::OsString, Option<std::fs::FileType>>, Vec<&'a str>)>);
 
-impl Listing {
-    fn read(dir: &Path) -> Self {
+impl<'a> Listing<'a> {
+    /// `firsts`: the names the walk will ask about. One listed in another case
+    /// is noted, compared only with entries of its length and first letter.
+    fn read(dir: &Path, firsts: &[&'a str]) -> Self {
         let Ok(entries) = std::fs::read_dir(dir) else { return Listing(None) };
         let mut map = std::collections::HashMap::new();
+        let mut other_case: Vec<&'a str> = Vec::new();
         for entry in entries.flatten() {
-            map.insert(entry.file_name(), entry.file_type().ok());
+            let name = entry.file_name();
+            let b = name.as_encoded_bytes();
+            for f in firsts {
+                let fb = f.as_bytes();
+                if b.len() == fb.len() && b[0].eq_ignore_ascii_case(&fb[0]) && b != fb && b.eq_ignore_ascii_case(fb) {
+                    other_case.push(f);
+                }
+            }
+            map.insert(name, entry.file_type().ok());
         }
-        Listing(Some(map))
+        Listing(Some((map, other_case)))
     }
 
     /// The type of `name` here, or None when it is not here. Unknown (the
     /// directory could not be listed, or the entry's type not read) is
-    /// `Some(None)`: ask the filesystem.
+    /// `Some(None)`: ask the filesystem. So is a name listed only in another
+    /// case (`.GIT`, `.VSCode`): on a case-insensitive filesystem (NTFS, APFS,
+    /// an ext4 casefold directory) `dir/.git` opens it, and only the filesystem
+    /// can say whether it does here.
     fn get(&self, name: &std::ffi::OsStr) -> Option<Option<std::fs::FileType>> {
         match &self.0 {
-            Some(map) => map.get(name).copied(),
+            Some((map, other_case)) => match map.get(name) {
+                Some(t) => Some(*t),
+                None if other_case.iter().any(|f| name == std::ffi::OsStr::new(f)) => Some(None),
+                None => None,
+            },
             None => Some(None),
         }
     }
@@ -433,7 +456,7 @@ impl Listing {
 /// walk follows no symlink, so it is the resolved root joined with the same
 /// names, and the check against `open` costs no system call. `seen` records the
 /// directory, for tests.
-fn visit(d: &Dir, names: &[&str], home: bool, out: &mut Out, below: &mut Vec<Dir>, seen: &mut Vec<PathBuf>) {
+fn visit(d: &Dir, names: &[&str], home: bool, firsts: &[&str], out: &mut Out, below: &mut Vec<Dir>, seen: &mut Vec<PathBuf>) {
     let (dir, real, depth) = (d.path.as_path(), d.real.as_path(), d.depth);
     if cfg!(test) {
         seen.push(real.to_path_buf());
@@ -446,7 +469,7 @@ fn visit(d: &Dir, names: &[&str], home: bool, out: &mut Out, below: &mut Vec<Dir
         out.push_at(deny(dir.to_path_buf(), true), real);
         return;
     }
-    let listing = Listing::read(dir);
+    let listing = Listing::read(dir, firsts);
     // A git repo is a directory holding `.git`, a directory or a file
     // (`gitdir:` for submodules and worktrees), followed if it is a symlink.
     let dotgit = dir.join(".git");
@@ -501,6 +524,10 @@ fn visit(d: &Dir, names: &[&str], home: bool, out: &mut Out, below: &mut Vec<Dir
         None => {}
     }
     let home_names: &[&str] = if home { HANDOFF_HOME_NAMES } else { &[] };
+    // Where an absent name gets a rule: a writable root, a repository's
+    // directory, and anything inside a `.git` (a root named in one), whose
+    // absent paths the Linux placeholders hold.
+    let holds_absent = depth == 0 || git.is_some() || listing.get(std::ffi::OsStr::new(".git")).is_some() || real.components().any(|c| c.as_os_str() == ".git");
     for name in names.iter().chain(home_names) {
         let mut comps = Path::new(name).components();
         let Some(first) = comps.next() else { continue };
@@ -529,14 +556,14 @@ fn visit(d: &Dir, names: &[&str], home: bool, out: &mut Out, below: &mut Vec<Dir
         // components; otherwise it is resolved.
         let rule = deny(dir.join(name), true);
         match kind {
-            None if depth == 0 || listing.get(std::ffi::OsStr::new(".git")).is_some() => out.push_at(rule, &real.join(name)),
+            None if holds_absent => out.push_at(rule, &real.join(name)),
             None => {}
             Some(Some(t)) if !t.is_symlink() && comps.next().is_none() => out.push_at(rule, &real.join(name)),
             _ => out.push(rule),
         }
     }
 
-    let Listing(Some(entries)) = listing else { return };
+    let Listing(Some((entries, _))) = listing else { return };
     for (name, t) in entries {
         let Some(t) = t else { continue };
         // Do not follow symlinks (a symlink could point outside the root).

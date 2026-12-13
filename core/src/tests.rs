@@ -1375,6 +1375,12 @@ fn the_walk_keeps_every_rule_of_alpha34_that_a_backend_reads() {
         "ws/exempt-checkout/sub",
         "ws/home-ish/.config/systemd/user",
         "scratch/tmp/.git/hooks",
+        // Other cases of handoff names: the same paths on a case-insensitive
+        // filesystem (APFS here, NTFS, an ext4 casefold directory).
+        "ws/src/caps/.VSCode",
+        "ws/caps-repo/.GIT/hooks",
+        // A writable root named inside a `.git`, with a directory in it.
+        "ws/.git/objects/scr/sub",
     ] {
         fs::create_dir_all(base.join(d)).unwrap();
     }
@@ -1396,11 +1402,14 @@ fn the_walk_keeps_every_rule_of_alpha34_that_a_backend_reads() {
     fs::write(ws.join("src/.mcp.json"), "").unwrap();
     fs::write(ws.join("src/a/.envrc"), "").unwrap();
     fs::write(ws.join("home-ish/.bashrc"), "").unwrap();
+    fs::write(ws.join("src/caps/.VSCode/tasks.json"), "{}").unwrap();
+    fs::write(ws.join("src/caps/.MCP.json"), "{}").unwrap();
+    fs::write(ws.join("caps-repo/.GIT/config"), "").unwrap();
     // A directory the walk cannot list.
     fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
 
     let mut p = Policy {
-        writable_roots: vec![ws.clone(), base.join("scratch"), base.join("ws/../ws/src")],
+        writable_roots: vec![ws.clone(), base.join("scratch"), base.join("ws/../ws/src"), ws.join(".git/objects/scr")],
         ..Default::default()
     };
     let mut cases = 0;
@@ -1426,6 +1435,7 @@ fn the_walk_keeps_every_rule_of_alpha34_that_a_backend_reads() {
                     assert!(fs::symlink_metadata(&gone.path).is_err(), "{at}: {} exists", gone.path.display());
                     assert!(!roots.contains(&base), "{at}: {} is at a root", gone.path.display());
                     assert!(fs::symlink_metadata(base.join(".git")).is_err(), "{at}: {} is in a repository", gone.path.display());
+                    assert!(!gone.path.components().any(|c| c.as_os_str() == ".git"), "{at}: {} is inside a .git", gone.path.display());
                 }
                 // And every step that reads them answers the same.
                 assert_eq!(p.linux_write_allowlist(), p.linux_write_allowlist_from(&then, &|_| false), "{at}: the carve");
