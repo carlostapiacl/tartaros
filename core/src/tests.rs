@@ -280,7 +280,9 @@ fn protects_nested_git_hooks_at_any_depth() {
 fn opencode_surfaces_are_denied_at_any_depth() {
     // OpenCode loads `.opencode/` and `opencode.json(c)` from the session's
     // directory and every directory above it, so a nested one is loaded by a
-    // session in that subdirectory: denied there, present or not.
+    // session in that subdirectory: denied there, present or not. A present one
+    // is a rule; an absent one is refused by name when it is made (the guard,
+    // the macOS patterns), not by a rule per directory.
     let tmp = std::env::temp_dir().join(format!("sbx-opencode-{}", std::process::id()));
     let root = tmp.join("work");
     fs::create_dir_all(root.join("pkg/.opencode/agents")).unwrap();
@@ -296,13 +298,16 @@ fn opencode_surfaces_are_denied_at_any_depth() {
         root.join("opencode.jsonc"),
         root.join(".config/opencode"),
         root.join("pkg/.opencode"),
-        root.join("pkg/opencode.json"),
         root.join("sub/opencode.json"),
-        root.join("sub/opencode.jsonc"),
-        root.join("sub/.opencode"),
     ] {
         let r = rules.iter().find(|r| r.path == p).unwrap_or_else(|| panic!("{} not denied", p.display()));
         assert!(r.even_if_absent, "{} must be denied even if absent", p.display());
+    }
+    let guard = HandoffMatcher::new(&policy);
+    let real = resolve_best_effort(&root);
+    for absent in ["pkg/opencode.json", "sub/opencode.jsonc", "sub/.opencode", "sub/.opencode/plugins/x.js"] {
+        assert!(!rules.iter().any(|r| r.path == root.join(absent)), "{absent}: no rule per absent nested name");
+        assert!(guard.protected(real.join(absent).as_os_str().as_encoded_bytes()), "{absent} is refused when made");
     }
     assert!(!rules.iter().any(|r| root.join("pkg/index.js").starts_with(&r.path)), "an ordinary file stays writable");
     // A writable root named inside a `.opencode` is a root inside the surface.
@@ -1187,5 +1192,294 @@ fn the_symlink_scan_skips_exempt_and_scratch_directories() {
     assert!(!denies.contains(&base.join("dot/a")), "the link in the exempt tree is not read");
     p.handoff_exempt.clear();
     assert!(!p.symlinked_handoff_denies(30, None).1.is_empty(), "without the exemption the budget runs out");
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// The trust-handoff walk of 0.1.0-alpha.34, verbatim, with the filter that
+/// followed it: what the faster walk must still produce, rule for rule.
+mod alpha34 {
+    use crate::handoff::*;
+    use crate::FsRule;
+    use crate::paths::resolve_best_effort;
+    use std::path::{Path, PathBuf};
+
+    pub(super) fn expand_root(root: &Path, names: &[&str], home: bool, open: &[PathBuf], out: &mut Vec<FsRule>) {
+        let real = resolve_best_effort(root);
+        if is_open(&real, open) {
+            return;
+        }
+        // Top-level config handoff files: deny even if absent.
+        for name in names {
+            out.push(deny(root.join(name), true));
+        }
+        // Opt-in home-handoff names, same treatment (deny even if absent).
+        if home {
+            for name in HANDOFF_HOME_NAMES {
+                out.push(deny(root.join(name), true));
+            }
+        }
+        walk(root, &real, 0, true, names, home, open, out);
+    }
+
+    /// Whether the resolved directory `real` lies in one of the `open` ones.
+    pub(super) fn is_open(real: &Path, open: &[PathBuf]) -> bool {
+        open.iter().any(|o| real.starts_with(o))
+    }
+
+    /// Recursive walk. At each directory, protect a repo's git handoff files if the
+    /// directory is a git repo, and protect any config handoff files that exist.
+    /// `real` is `dir` resolved: the walk follows no symlink, so it is the resolved
+    /// root joined with the same names, and the check against `open` costs no
+    /// system call.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn walk(dir: &Path, real: &Path, depth: usize, is_root: bool, names: &[&str], home: bool, open: &[PathBuf], out: &mut Vec<FsRule>) {
+        if depth > MAX_WALK_DEPTH {
+            // Fail-safe: beyond the discovery bound we cannot verify which
+            // trust-handoff paths live below, so deny write to the whole subtree
+            // instead of silently leaving it writable. The carve excludes it, so a
+            // deep `.git/hooks` can never become writable just by being far down.
+            out.push(deny(dir.to_path_buf(), true));
+            return;
+        }
+        if is_git_repo(dir) {
+            let dotgit = dir.join(".git");
+            if dotgit.is_file() {
+                // Worktree / submodule: `.git` is a FILE holding `gitdir: <path>`.
+                // Rewriting it repoints the repo at attacker-controlled hooks, so deny
+                // writing the pointer itself...
+                out.push(deny(dotgit.clone(), true));
+                // ...and follow the pointer: if the real gitdir falls under a writable
+                // root, its hooks/config are a live handoff surface that nothing else
+                // protects (that directory has no `.git` of its own, so the walk never
+                // sees it as a repo). Deny them at the resolved location.
+                if let Some(gitdir) = read_gitdir_pointer(&dotgit, dir) {
+                    out.push(deny(gitdir.join("hooks"), true));
+                    out.push(deny(gitdir.join("config"), true));
+                    // A linked worktree's gitdir is `<main>/.git/worktrees/<name>`.
+                    for name in HANDOFF_WORKTREE_NAMES {
+                        out.push(deny(gitdir.join(name), true));
+                    }
+                    deny_git_modules_handoff(&gitdir.join("modules"), 0, out);
+                }
+            } else {
+                for name in HANDOFF_GIT_NAMES {
+                    out.push(deny(dir.join(name), true));
+                }
+                // Submodule gitdirs live under `.git/modules/<name>/…`; their hooks and
+                // config are the same handoff surface. Deny those (leaving objects/refs
+                // writable so submodule operations still work).
+                deny_git_modules_handoff(&dotgit.join("modules"), 0, out);
+                deny_git_worktrees_handoff(&dotgit.join("worktrees"), out);
+            }
+        }
+        // A handoff name whose first component is a symlink that resolves nowhere (a
+        // cycle like `.claude -> .claude-x -> .claude`, or a dangling link) has no
+        // inode to protect behind it. Deny the link entry itself, so it cannot be
+        // dropped and replaced by a real directory, and where it points, so a
+        // dangling target cannot be created: fail closed.
+        for name in names.iter().chain(if home { HANDOFF_HOME_NAMES } else { &[] }) {
+            let Some(first) = Path::new(name).components().next() else { continue };
+            let link = dir.join(first);
+            if unresolvable_link(&link) {
+                out.push(deny(resolve_best_effort(&link), true));
+                out.push(deny(link, true));
+            }
+        }
+        if !is_root {
+            // Nested config-handoff names are denied even when absent, like the
+            // top-level ones: the agent must not be able to CREATE one a trusted tool
+            // later runs. (On Linux an absent nested path can only be withheld where a
+            // mount namespace is unavailable — the carve covers it; the bind-mount
+            // strategy and macOS regex both cover absent paths.)
+            for name in names {
+                out.push(deny(dir.join(name), true));
+            }
+            if home {
+                for name in HANDOFF_HOME_NAMES {
+                    out.push(deny(dir.join(name), true));
+                }
+            }
+        }
+
+        let entries = match std::fs::read_dir(dir) {
+            Ok(e) => e,
+            Err(_) => return,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // Do not follow symlinks (a symlink could point outside the root).
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            // Never descend into a .git directory: its internals are already denied.
+            if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+                continue;
+            }
+            // Nor into an exempt or scratch directory: what it holds is not
+            // protected, so reading it (a `node_modules`, a module cache) only costs.
+            let real_child = real.join(entry.file_name());
+            if is_open(&real_child, open) {
+                continue;
+            }
+            walk(&path, &real_child, depth + 1, false, names, home, open, out);
+        }
+    }
+
+    fn is_git_repo(dir: &Path) -> bool {
+        let dotgit = dir.join(".git");
+        dotgit.is_dir() || dotgit.is_file()
+    }
+
+    pub(super) fn rules(p: &crate::Policy) -> Vec<FsRule> {
+        let names = p.handoff_config_names();
+        let open: Vec<PathBuf> = p.handoff_open().map(|e| resolve_best_effort(e)).collect();
+        let mut out = Vec::new();
+        for root in &p.writable_roots {
+            expand_root(root, &names, p.protect_home_handoff, &open, &mut out);
+        }
+        out.retain(|r| !p.handoff_exempted(&r.path));
+        for a in p.ancestor_handoff_denies() {
+            out.push(deny(a, true));
+        }
+        dedup(&mut out);
+        out
+    }
+}
+
+#[test]
+fn the_walk_keeps_every_rule_of_alpha34_that_a_backend_reads() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let base = std::env::temp_dir().join(format!("tt-a34-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    for d in [
+        "ws/.git/hooks",
+        "ws/.git/modules/sm/hooks",
+        "ws/.git/modules/sm/modules/inner",
+        "ws/.git/worktrees/w1",
+        "ws/.claude",
+        "ws/.github/workflows",
+        "ws/.config/goose",
+        "ws/src/a/b/.vscode",
+        "ws/src/real-claude/.claude",
+        "ws/src/nested/.git",
+        "ws/node_modules/pkg/.claude/commands",
+        "ws/node_modules/pkg/.git/hooks",
+        "ws/linked/target",
+        "ws/locked/inside/.claude",
+        "ws/gitdirs/elsewhere/hooks",
+        "ws/checkout",
+        "ws/exempt-checkout/sub",
+        "ws/home-ish/.config/systemd/user",
+        "scratch/tmp/.git/hooks",
+    ] {
+        fs::create_dir_all(base.join(d)).unwrap();
+    }
+    let base = base.canonicalize().unwrap();
+    let ws = base.join("ws");
+    // Dangling and cyclic links in a handoff name's first component.
+    symlink("nowhere", ws.join("src/a/.codex")).unwrap();
+    symlink(".claude-x", ws.join("src/a/b/.claude")).unwrap();
+    symlink(".claude", ws.join("src/a/b/.claude-x")).unwrap();
+    // A `.claude` that is a link into the exempt tree, and a real `.claude`
+    // whose `commands` is one.
+    symlink(ws.join("node_modules/pkg/.claude"), ws.join("src/.claude")).unwrap();
+    symlink(ws.join("node_modules/pkg/.claude/commands"), ws.join("src/real-claude/.claude/commands")).unwrap();
+    // A `.git` pointer file, one into the exempt tree, and a `.git` symlink.
+    fs::write(ws.join("checkout/.git"), format!("gitdir: {}\n", ws.join("gitdirs/elsewhere").display())).unwrap();
+    fs::write(ws.join("exempt-checkout/.git"), format!("gitdir: {}\n", ws.join("node_modules/pkg/.git").display())).unwrap();
+    symlink(ws.join("src/nested/.git"), ws.join("linked/target/.git")).unwrap();
+    // Plain files named like handoff surfaces.
+    fs::write(ws.join("src/.mcp.json"), "").unwrap();
+    fs::write(ws.join("src/a/.envrc"), "").unwrap();
+    fs::write(ws.join("home-ish/.bashrc"), "").unwrap();
+    // A directory the walk cannot list.
+    fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mut p = Policy {
+        writable_roots: vec![ws.clone(), base.join("scratch"), base.join("ws/../ws/src")],
+        ..Default::default()
+    };
+    let mut cases = 0;
+    for exempt in [vec![], vec![ws.join("node_modules")], vec![ws.join("node_modules"), ws.join("exempt-checkout/../exempt-checkout")]] {
+        for scratch in [vec![], vec![base.join("scratch")]] {
+            for home in [false, true] {
+                p.handoff_exempt = exempt.clone();
+                p.handoff_scratch = scratch.clone();
+                p.protect_home_handoff = home;
+                let now = p.trust_handoff_rules();
+                let then = alpha34::rules(&p);
+                let at = format!("exempt {exempt:?} scratch {scratch:?} home {home}");
+                // Nothing new; what is gone is only an absent name in a directory
+                // that is neither a writable root nor a git repository.
+                let extra: Vec<_> = now.iter().filter(|r| !then.contains(r)).collect();
+                assert!(extra.is_empty(), "{at}: only now: {extra:?}");
+                let roots: Vec<PathBuf> = p.writable_roots.clone();
+                for gone in then.iter().filter(|r| !now.contains(r)) {
+                    let mut base = gone.path.clone();
+                    while std::fs::symlink_metadata(&base).is_err() {
+                        base.pop();
+                    }
+                    assert!(fs::symlink_metadata(&gone.path).is_err(), "{at}: {} exists", gone.path.display());
+                    assert!(!roots.contains(&base), "{at}: {} is at a root", gone.path.display());
+                    assert!(fs::symlink_metadata(base.join(".git")).is_err(), "{at}: {} is in a repository", gone.path.display());
+                }
+                // And every step that reads them answers the same.
+                assert_eq!(p.linux_write_allowlist(), p.linux_write_allowlist_from(&then, &|_| false), "{at}: the carve");
+                assert_eq!(p.unresolvable_handoff_links(), Policy::unresolvable_links_in(&then), "{at}: dangling links");
+                let there = |v: &[FsRule]| v.iter().map(|r| resolve_best_effort(&r.path)).filter(|q| q.exists()).collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(there(&now), there(&then), "{at}: what exists");
+                assert!(then.len() > now.len(), "{at}: the fixture has absent nested names");
+                cases += 1;
+            }
+        }
+    }
+    assert_eq!(cases, 12);
+    fs::set_permissions(ws.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn the_parallel_walk_gives_the_same_rules_and_reads_the_same_directories() {
+    let base = std::env::temp_dir().join(format!("tt-par-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let ws = base.join("ws");
+    // Past WALK_ALONE, so the threads start, with handoff paths spread through it.
+    for i in 0..30 {
+        for j in 0..25 {
+            fs::create_dir_all(ws.join(format!("m{i}/d{j}/x"))).unwrap();
+        }
+        fs::create_dir_all(ws.join(format!("m{i}/.git/hooks"))).unwrap();
+        fs::create_dir_all(ws.join(format!("m{i}/d3/.claude/commands"))).unwrap();
+        fs::write(ws.join(format!("m{i}/d7/x/.envrc")), "").unwrap();
+        fs::create_dir_all(ws.join(format!("m{i}/node_modules/p/.github/workflows"))).unwrap();
+    }
+    let ws = ws.canonicalize().unwrap();
+    let exempt: Vec<PathBuf> = (0..30).step_by(2).map(|i| ws.join(format!("m{i}/node_modules"))).collect();
+    let open: Vec<PathBuf> = exempt.iter().map(|e| resolve_best_effort(e)).collect();
+    let p = Policy { writable_roots: vec![ws.clone()], ..Default::default() };
+    let names = p.handoff_config_names();
+    let run = |threads: usize| {
+        WALKED.with(|w| w.borrow_mut().clear());
+        let mut out = Vec::new();
+        handoff::expand_root_with(&ws, &names, true, &open, threads, &mut out);
+        handoff::dedup(&mut out);
+        let mut seen = WALKED.with(|w| w.borrow().clone());
+        seen.sort();
+        (out, seen)
+    };
+    let (one, seen_one) = run(1);
+    assert!(seen_one.len() > 1000, "{} directories", seen_one.len());
+    assert!(one.iter().any(|r| r.path == ws.join("m5/d3/.claude/commands")));
+    assert!(one.iter().any(|r| r.path == ws.join("m1/node_modules/p/.github/workflows")));
+    assert!(!one.iter().any(|r| r.path.starts_with(ws.join("m2/node_modules"))));
+    for threads in [2, 4, 8] {
+        let (many, seen_many) = run(threads);
+        assert_eq!(many, one, "{threads} threads: the rules");
+        assert_eq!(seen_many, seen_one, "{threads} threads: the directories read, each once");
+    }
     let _ = fs::remove_dir_all(&base);
 }

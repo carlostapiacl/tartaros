@@ -538,8 +538,7 @@ fn warn_reachable_host_sockets(p: &Policy) {
 /// Ubuntu 24.04 without root. `explain` said it; `run` did not.
 #[cfg(target_os = "linux")]
 fn warn_roots_without_new_entries(p: &Policy) {
-    let roots = tartaros_linux::roots_without_new_entries(p);
-    let gits = tartaros_linux::git_dirs_without_new_entries(p);
+    let (roots, gits) = tartaros_linux::new_entry_limits(p);
     if roots.is_empty() && gits.is_empty() {
         return;
     }

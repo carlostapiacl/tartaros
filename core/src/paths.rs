@@ -71,3 +71,14 @@ pub fn resolve_best_effort(path: &Path) -> PathBuf {
     }
     out
 }
+
+/// Whether `p` may be there: false only when it is certainly absent, told by
+/// one `lstat` instead of resolving it component by component. A path with a
+/// `..` is always "may be": `resolve_best_effort` takes `..` after the links
+/// before it and appends missing components as written, so `a/missing/../b`
+/// can resolve to something that exists though the kernel finds no
+/// `a/missing`. Without one, a path the kernel cannot find resolves to nothing
+/// that exists either.
+pub fn may_exist(p: &Path) -> bool {
+    p.components().any(|c| c == std::path::Component::ParentDir) || std::fs::symlink_metadata(p).is_ok()
+}

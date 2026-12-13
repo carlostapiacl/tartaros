@@ -21,6 +21,7 @@ use crate::handoff::expand_root;
 use crate::handoff::glob_matches;
 use crate::handoff::read_gitdir_pointer;
 use crate::paths::resolve_best_effort;
+use crate::paths::may_exist;
 use crate::handoff::root_inside_handoff_surface;
 use crate::handoff::unresolvable_link;
 
@@ -50,6 +51,13 @@ impl Policy {
     /// or rename whatever Landlock grants. Carving them would withhold their
     /// parent, the whole root for a top-level `.bashrc`, for nothing.
     pub fn linux_write_allowlist_except(&self, already_protected: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+        self.linux_write_allowlist_from(&self.trust_handoff_rules(), already_protected)
+    }
+
+    /// [`linux_write_allowlist_except`] from trust-handoff rules already
+    /// computed (`trust_handoff_rules`), so a backend that needs them for more
+    /// than the carve walks the tree once.
+    pub fn linux_write_allowlist_from(&self, handoff: &[FsRule], already_protected: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
         // Explicit write denies are kept even when the path does not exist yet:
         // the carve then withholds the nearest existing ancestor (only its
         // existing children are granted), so the absent path cannot be created.
@@ -61,7 +69,9 @@ impl Policy {
             .filter(|r| r.access == Access::Deny)
             .map(|r| resolve_best_effort(&r.path))
             .collect();
-        let mut denied: Vec<PathBuf> = self.trust_handoff_rules().into_iter().map(|r| r.path).collect();
+        // Most rules name a handoff file absent from a nested directory: one
+        // `lstat` drops those before the costly resolve (`may_exist`).
+        let mut denied: Vec<PathBuf> = handoff.iter().map(|r| r.path.clone()).filter(|p| may_exist(p)).collect();
         // Landlock protects by inode: a path that does not exist cannot be
         // carved out of an allow (and an absent name can still be created inside
         // a granted dir). So on Linux we only carve denies that EXIST; absent
@@ -350,8 +360,10 @@ impl Policy {
     /// For each git repository found (by a `.git` dir or file at any depth),
     /// `.git/hooks` and `.git/config` are denied, even if they do not exist yet.
     /// Top-level config handoff files are denied even if absent (the agent must
-    /// not be able to create them); nested config handoff files are denied where
-    /// they already exist.
+    /// not be able to create them), and so are the ones in a git repository's
+    /// directory, where a backend holds an absent path; nested config handoff
+    /// files are denied where they already exist. A nested one made later is
+    /// refused by name when it is made (the Linux guard, the macOS patterns).
     pub fn trust_handoff_rules(&self) -> Vec<FsRule> {
         if !self.trust_handoff_on() {
             return Vec::new();
@@ -362,10 +374,7 @@ impl Policy {
         for root in &self.writable_roots {
             expand_root(root, &names, self.protect_home_handoff, &open, &mut out);
         }
-        // The walk does not enter an open directory, but a rule found outside one
-        // can still land in it (a `.git` pointer or a dangling link resolved
-        // there): drop those here, as before the walk was pruned.
-        out.retain(|r| !self.handoff_exempted(&r.path));
+        // `expand_root` leaves out every rule that lands in an open directory.
         // Upward check: a writable root named INSIDE a handoff surface (e.g. under
         // `<repo>/.git/hooks/`) is denied wholesale — the downward walk can't see
         // the enclosing surface, so without this the root would be fully writable
@@ -656,7 +665,12 @@ impl Policy {
     /// bind mount cannot cover one (there is nothing to bind), so the Linux
     /// backend carves the policy instead.
     pub fn unresolvable_handoff_links(&self) -> Vec<PathBuf> {
-        self.trust_handoff_rules().into_iter().map(|r| r.path).filter(|p| unresolvable_link(p)).collect()
+        Self::unresolvable_links_in(&self.trust_handoff_rules())
+    }
+
+    /// [`unresolvable_handoff_links`] among rules already computed.
+    pub fn unresolvable_links_in(handoff: &[FsRule]) -> Vec<PathBuf> {
+        handoff.iter().map(|r| &r.path).filter(|p| unresolvable_link(p)).cloned().collect()
     }
 
     /// For each read deny whose path does not exist yet, its nearest existing

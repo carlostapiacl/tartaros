@@ -241,26 +241,125 @@ pub(crate) fn carve(dir: &Path, denied: &[PathBuf], out: &mut Vec<PathBuf>) {
 
 /// Expand one writable root into its trust-handoff denies. `open` holds the
 /// resolved `handoff_exempt` and `handoff_scratch` directories: the walk does
-/// not enter them, since every rule it would find there is dropped afterwards
-/// (`Policy::trust_handoff_rules` keeps that filter, so a directory missed here,
-/// a case-folded name say, costs time and nothing else). A root that is itself
-/// open (a scratch root) is not walked at all.
+/// not enter them, and a rule that lands in one is left out, as the caller's
+/// filter did before (see [`Out`]). A root that is itself open (a scratch root)
+/// is not walked at all.
 pub(crate) fn expand_root(root: &Path, names: &[&str], home: bool, open: &[PathBuf], out: &mut Vec<FsRule>) {
+    expand_root_with(root, names, home, open, walk_threads(), out);
+}
+
+/// How many threads the walk may use on a large tree: listing directories is
+/// waiting on the filesystem, which several threads do side by side. Up to 8;
+/// `TARTAROS_WALK_THREADS` sets it (1 on a spinning disk, where reading in
+/// parallel only moves the head more).
+fn walk_threads() -> usize {
+    if let Some(n) = std::env::var("TARTAROS_WALK_THREADS").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        return n.clamp(1, 64);
+    }
+    std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8)
+}
+
+/// Directories read on the calling thread before the walk starts more: a
+/// project tree is done by then, without paying for a thread.
+const WALK_ALONE: usize = 256;
+
+/// [`expand_root`] on at most `threads` threads (1: all on the calling one).
+/// The rules are the same whatever the number: each directory gives its own,
+/// and the caller sorts them.
+pub(crate) fn expand_root_with(root: &Path, names: &[&str], home: bool, open: &[PathBuf], threads: usize, out: &mut Vec<FsRule>) {
     let real = resolve_best_effort(root);
     if is_open(&real, open) {
         return;
     }
-    // Top-level config handoff files: deny even if absent.
-    for name in names {
-        out.push(deny(root.join(name), true));
-    }
-    // Opt-in home-handoff names, same treatment (deny even if absent).
-    if home {
-        for name in HANDOFF_HOME_NAMES {
-            out.push(deny(root.join(name), true));
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<Dir> = vec![Dir { path: root.to_path_buf(), real, depth: 0 }];
+    let mut alone = 0;
+    while let Some(d) = stack.pop() {
+        visit(&d, names, home, &mut Out { open, rules: out }, &mut stack, &mut seen);
+        alone += 1;
+        if alone >= WALK_ALONE && threads > 1 && stack.len() > 1 {
+            break;
         }
     }
-    walk(root, &real, 0, true, names, home, open, out);
+    if !stack.is_empty() {
+        let queue = std::sync::Mutex::new(Queue { dirs: stack, busy: 0 });
+        let more = std::sync::Condvar::new();
+        let work = || {
+            let (mut rules, mut seen, mut below) = (Vec::new(), Vec::new(), Vec::new());
+            loop {
+                let next = {
+                    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(d) = q.dirs.pop() {
+                            q.busy += 1;
+                            break Some(d);
+                        }
+                        if q.busy == 0 {
+                            break None;
+                        }
+                        q = more.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                let Some(d) = next else { break };
+                // A panic here must not leave the others waiting on a directory
+                // that will never be done: mark it done, wake them, then go on
+                // panicking (the scope re-raises it).
+                let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    visit(&d, names, home, &mut Out { open, rules: &mut rules }, &mut below, &mut seen)
+                }));
+                let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                if let Err(panic) = read {
+                    q.busy -= 1;
+                    q.dirs.clear();
+                    drop(q);
+                    more.notify_all();
+                    std::panic::resume_unwind(panic);
+                }
+                let added = below.len();
+                q.dirs.append(&mut below);
+                q.busy -= 1;
+                let over = q.busy == 0 && q.dirs.is_empty();
+                drop(q);
+                // Wake a waiting thread per new directory, and all of them when
+                // nothing is left to read, so they can finish.
+                if over {
+                    more.notify_all();
+                } else {
+                    for _ in 0..added.min(threads) {
+                        more.notify_one();
+                    }
+                }
+            }
+            (rules, seen)
+        };
+        let done: Vec<(Vec<FsRule>, Vec<PathBuf>)> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+            workers.into_iter().map(|w| w.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+        });
+        for (rules, more_seen) in done {
+            out.extend(rules);
+            seen.extend(more_seen);
+        }
+    }
+    #[cfg(test)]
+    crate::tests::WALKED.with(|w| w.borrow_mut().extend(seen));
+    #[cfg(not(test))]
+    drop(seen);
+}
+
+/// A directory still to read: as named under its root, resolved, and how deep.
+struct Dir {
+    path: PathBuf,
+    real: PathBuf,
+    depth: usize,
+}
+
+/// The directories the parallel walk has yet to read, and how many threads are
+/// reading one (whose subdirectories may still come): the walk is over when
+/// both are none.
+struct Queue {
+    dirs: Vec<Dir>,
+    busy: usize,
 }
 
 /// Whether the resolved directory `real` lies in one of the `open` ones.
@@ -268,26 +367,105 @@ pub(crate) fn is_open(real: &Path, open: &[PathBuf]) -> bool {
     open.iter().any(|o| real.starts_with(o))
 }
 
-/// Recursive walk. At each directory, protect a repo's git handoff files if the
-/// directory is a git repo, and protect any config handoff files that exist.
-/// `real` is `dir` resolved: the walk follows no symlink, so it is the resolved
-/// root joined with the same names, and the check against `open` costs no
-/// system call.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn walk(dir: &Path, real: &Path, depth: usize, is_root: bool, names: &[&str], home: bool, open: &[PathBuf], out: &mut Vec<FsRule>) {
-    #[cfg(test)]
-    crate::tests::WALKED.with(|w| w.borrow_mut().push(real.to_path_buf()));
+/// Where the walk puts its rules, leaving out the ones in an open directory.
+/// A rule is checked on its real path: known without a system call when the
+/// walk can tell no symlink is on the way (`push_at`), resolved otherwise
+/// (`push`). The same answer as resolving every rule, which with hundreds of
+/// thousands of nested rules cost ten times the walk.
+struct Out<'a> {
+    open: &'a [PathBuf],
+    rules: &'a mut Vec<FsRule>,
+}
+
+impl Out<'_> {
+    /// A rule whose real path is not known: resolved when there is an open
+    /// directory it could land in.
+    fn push(&mut self, rule: FsRule) {
+        if self.open.is_empty() || !is_open(&resolve_best_effort(&rule.path), self.open) {
+            self.rules.push(rule);
+        }
+    }
+
+    /// A rule whose real path is `real`.
+    fn push_at(&mut self, rule: FsRule, real: &Path) {
+        if self.open.is_empty() || !is_open(real, self.open) {
+            self.rules.push(rule);
+        }
+    }
+
+    fn extend(&mut self, rules: Vec<FsRule>) {
+        for r in rules {
+            self.push(r);
+        }
+    }
+}
+
+/// One directory's entries, read once: what the walk asks of each handoff name
+/// (is it there, is it a symlink, a directory) is answered from the listing
+/// instead of a system call per name, and per entry from its directory-entry
+/// type instead of a `stat`.
+struct Listing(Option<std::collections::HashMap<std::ffi::OsString, Option<std::fs::FileType>>>);
+
+impl Listing {
+    fn read(dir: &Path) -> Self {
+        let Ok(entries) = std::fs::read_dir(dir) else { return Listing(None) };
+        let mut map = std::collections::HashMap::new();
+        for entry in entries.flatten() {
+            map.insert(entry.file_name(), entry.file_type().ok());
+        }
+        Listing(Some(map))
+    }
+
+    /// The type of `name` here, or None when it is not here. Unknown (the
+    /// directory could not be listed, or the entry's type not read) is
+    /// `Some(None)`: ask the filesystem.
+    fn get(&self, name: &std::ffi::OsStr) -> Option<Option<std::fs::FileType>> {
+        match &self.0 {
+            Some(map) => map.get(name).copied(),
+            None => Some(None),
+        }
+    }
+}
+
+/// One directory of the walk. Protect a repo's git handoff files if the
+/// directory is a git repo, and the config handoff files (see below), and put
+/// the subdirectories to walk in `below`. `d.real` is `d.path` resolved: the
+/// walk follows no symlink, so it is the resolved root joined with the same
+/// names, and the check against `open` costs no system call. `seen` records the
+/// directory, for tests.
+fn visit(d: &Dir, names: &[&str], home: bool, out: &mut Out, below: &mut Vec<Dir>, seen: &mut Vec<PathBuf>) {
+    let (dir, real, depth) = (d.path.as_path(), d.real.as_path(), d.depth);
+    if cfg!(test) {
+        seen.push(real.to_path_buf());
+    }
     if depth > MAX_WALK_DEPTH {
         // Fail-safe: beyond the discovery bound we cannot verify which
         // trust-handoff paths live below, so deny write to the whole subtree
         // instead of silently leaving it writable. The carve excludes it, so a
         // deep `.git/hooks` can never become writable just by being far down.
-        out.push(deny(dir.to_path_buf(), true));
+        out.push_at(deny(dir.to_path_buf(), true), real);
         return;
     }
-    if is_git_repo(dir) {
-        let dotgit = dir.join(".git");
-        if dotgit.is_file() {
+    let listing = Listing::read(dir);
+    // A git repo is a directory holding `.git`, a directory or a file
+    // (`gitdir:` for submodules and worktrees), followed if it is a symlink.
+    let dotgit = dir.join(".git");
+    let git = match listing.get(std::ffi::OsStr::new(".git")) {
+        None => None,
+        Some(Some(t)) if t.is_dir() => Some(false),
+        Some(Some(t)) if t.is_file() => Some(true),
+        Some(_) => {
+            if dotgit.is_dir() {
+                Some(false)
+            } else if dotgit.is_file() {
+                Some(true)
+            } else {
+                None
+            }
+        }
+    };
+    match git {
+        Some(true) => {
             // Worktree / submodule: `.git` is a FILE holding `gitdir: <path>`.
             // Rewriting it repoints the repo at attacker-controlled hooks, so deny
             // writing the pointer itself...
@@ -303,73 +481,79 @@ pub(crate) fn walk(dir: &Path, real: &Path, depth: usize, is_root: bool, names: 
                 for name in HANDOFF_WORKTREE_NAMES {
                     out.push(deny(gitdir.join(name), true));
                 }
-                deny_git_modules_handoff(&gitdir.join("modules"), 0, out);
+                let mut modules = Vec::new();
+                deny_git_modules_handoff(&gitdir.join("modules"), 0, &mut modules);
+                out.extend(modules);
             }
-        } else {
+        }
+        Some(false) => {
             for name in HANDOFF_GIT_NAMES {
                 out.push(deny(dir.join(name), true));
             }
             // Submodule gitdirs live under `.git/modules/<name>/…`; their hooks and
             // config are the same handoff surface. Deny those (leaving objects/refs
             // writable so submodule operations still work).
-            deny_git_modules_handoff(&dotgit.join("modules"), 0, out);
-            deny_git_worktrees_handoff(&dotgit.join("worktrees"), out);
+            let mut more = Vec::new();
+            deny_git_modules_handoff(&dotgit.join("modules"), 0, &mut more);
+            deny_git_worktrees_handoff(&dotgit.join("worktrees"), &mut more);
+            out.extend(more);
         }
+        None => {}
     }
-    // A handoff name whose first component is a symlink that resolves nowhere (a
-    // cycle like `.claude -> .claude-x -> .claude`, or a dangling link) has no
-    // inode to protect behind it. Deny the link entry itself, so it cannot be
-    // dropped and replaced by a real directory, and where it points, so a
-    // dangling target cannot be created: fail closed.
-    for name in names.iter().chain(if home { HANDOFF_HOME_NAMES } else { &[] }) {
-        let Some(first) = Path::new(name).components().next() else { continue };
+    let home_names: &[&str] = if home { HANDOFF_HOME_NAMES } else { &[] };
+    for name in names.iter().chain(home_names) {
+        let mut comps = Path::new(name).components();
+        let Some(first) = comps.next() else { continue };
+        let kind = listing.get(first.as_os_str());
+        // A handoff name whose first component is a symlink that resolves nowhere (a
+        // cycle like `.claude -> .claude-x -> .claude`, or a dangling link) has no
+        // inode to protect behind it. Deny the link entry itself, so it cannot be
+        // dropped and replaced by a real directory, and where it points, so a
+        // dangling target cannot be created: fail closed.
         let link = dir.join(first);
-        if unresolvable_link(&link) {
+        let maybe_link = matches!(kind, Some(None)) || matches!(kind, Some(Some(t)) if t.is_symlink());
+        if maybe_link && unresolvable_link(&link) {
             out.push(deny(resolve_best_effort(&link), true));
             out.push(deny(link, true));
         }
-    }
-    if !is_root {
-        // Nested config-handoff names are denied even when absent, like the
-        // top-level ones: the agent must not be able to CREATE one a trusted tool
-        // later runs. (On Linux an absent nested path can only be withheld where a
-        // mount namespace is unavailable — the carve covers it; the bind-mount
-        // strategy and macOS regex both cover absent paths.)
-        for name in names {
-            out.push(deny(dir.join(name), true));
-        }
-        if home {
-            for name in HANDOFF_HOME_NAMES {
-                out.push(deny(dir.join(name), true));
-            }
+        // Every config name that is there is denied, at any depth. One that is
+        // absent is denied where a backend holds an absent path, with a
+        // placeholder or an ACL: at a writable root and in a git repository's
+        // directory. Below those, a name made later is refused by name, at the
+        // moment it is made (the Linux guard, the macOS patterns); a rule per
+        // absent name in every directory (two dozen per directory, hundreds of
+        // thousands in a large tree) held nothing that every backend did not drop,
+        // and resolving them was most of the cost of starting a run.
+        // Its real path is known without asking when its first component is
+        // absent, or a real file or directory and the name has no more
+        // components; otherwise it is resolved.
+        let rule = deny(dir.join(name), true);
+        match kind {
+            None if depth == 0 || listing.get(std::ffi::OsStr::new(".git")).is_some() => out.push_at(rule, &real.join(name)),
+            None => {}
+            Some(Some(t)) if !t.is_symlink() && comps.next().is_none() => out.push_at(rule, &real.join(name)),
+            _ => out.push(rule),
         }
     }
 
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
+    let Listing(Some(entries)) = listing else { return };
+    for (name, t) in entries {
+        let Some(t) = t else { continue };
         // Do not follow symlinks (a symlink could point outside the root).
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
-        if !meta.is_dir() || meta.file_type().is_symlink() {
+        if !t.is_dir() || t.is_symlink() {
             continue;
         }
         // Never descend into a .git directory: its internals are already denied.
-        if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
+        if name == ".git" {
             continue;
         }
         // Nor into an exempt or scratch directory: what it holds is not
         // protected, so reading it (a `node_modules`, a module cache) only costs.
-        let real_child = real.join(entry.file_name());
-        if is_open(&real_child, open) {
+        let real_child = real.join(&name);
+        if is_open(&real_child, out.open) {
             continue;
         }
-        walk(&path, &real_child, depth + 1, false, names, home, open, out);
+        below.push(Dir { path: dir.join(&name), real: real_child, depth: depth + 1 });
     }
 }
 
@@ -386,13 +570,6 @@ pub(crate) fn read_gitdir_pointer(dotgit: &Path, repo_dir: &Path) -> Option<Path
 /// Is `p` a symlink that does not resolve (dangling, or part of a cycle)?
 pub fn unresolvable_link(p: &Path) -> bool {
     std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(false) && std::fs::metadata(p).is_err()
-}
-
-/// A git repo is a directory containing `.git` (a dir, or a file for submodules
-/// and worktrees that reads `gitdir:`).
-fn is_git_repo(dir: &Path) -> bool {
-    let dotgit = dir.join(".git");
-    dotgit.is_dir() || dotgit.is_file()
 }
 
 /// Deny the handoff surface (`hooks/`, `config`) of every submodule gitdir under a
@@ -427,7 +604,7 @@ pub(crate) fn deny_git_modules_handoff(modules_dir: &Path, depth: usize, out: &m
 /// Deny what git reads per linked worktree (`HANDOFF_WORKTREE_NAMES`) under a
 /// repo's `.git/worktrees/<name>/`, present or not. The rest of a worktree's
 /// gitdir (`HEAD`, `index`, `logs`) stays writable, so work in it goes on.
-fn deny_git_worktrees_handoff(worktrees_dir: &Path, out: &mut Vec<FsRule>) {
+pub(crate) fn deny_git_worktrees_handoff(worktrees_dir: &Path, out: &mut Vec<FsRule>) {
     let Ok(entries) = std::fs::read_dir(worktrees_dir) else { return };
     for entry in entries.flatten() {
         let gitdir = entry.path();
