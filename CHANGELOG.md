@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.34] — 2026-12-13
+
 ### Fixed
 
 - **Startup no longer reads `--handoff-exempt` and `--handoff-scratch`
