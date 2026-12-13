@@ -113,8 +113,10 @@ does `AGENT_ID` (a SPIFFE-style URI naming the agent workload): a label passed
 through, never trusted or used to grant anything.
 
 **Already using sandbox-runtime?** `--settings settings.json` applies an existing
-sandbox-runtime config. It enforces every field it can and refuses, with exit 78,
-the ones it can't, instead of dropping them.
+sandbox-runtime config. It enforces every field it can and refuses, with exit 125,
+the ones it can't, instead of dropping them. What a launcher can rely on (exit codes, the settings
+file, `explain --json`, the effect log) is in [`docs/interface.md`](docs/interface.md), with
+JSON Schemas for each document.
 
 ## Checking it yourself
 

@@ -49,7 +49,7 @@ Optionally restrict to axes: `FilterSink::new(sink, mode).with_axes([Axis::Netwo
 Every collector emits the same `EffectEvent`:
 
 ```json
-{"ts":1760000000000,"role":"qa","axis":"network","action":"connect",
+{"v":1,"ts":1760000000000,"role":"qa","axis":"network","action":"connect",
  "target":"8.8.8.8:53","direction":"outside","outcome":"attempted","source":"net/proc"}
 ```
 
@@ -57,6 +57,7 @@ Every collector emits the same `EffectEvent`:
 - `action` / `target` — free-form, so a new kind of attempt needs no schema change.
 - `direction` — within / outside / unknown, per `core::catalog`.
 - `outcome` — attempted / allowed / denied (a pure observer records `attempted`).
+- `v` — the version of the event format (`docs/schema/effect/v1.json`); a change that breaks a reader raises it.
 - `source` — which collector saw it.
 
 ## Why observe, not only ask the wall

@@ -10,9 +10,12 @@ Beta means the interface stops moving under you. From beta.1 on, a change that
 breaks a flag, a policy file or `explain --json` first ships a deprecation
 warning for at least one release. Beta.1 ships when all of these hold:
 
-- [ ] **Frozen interface.** The CLI flags, the policy file format and the
-      `explain --json` schema are written down in `docs/` and covered by tests
-      that fail on an unannounced change.
+- [x] **Frozen interface.** The CLI flags, the policy file format, the exit
+      codes, the `explain --json` schema and the effect log are written down in
+      [`docs/interface.md`](docs/interface.md), with JSON Schemas in
+      [`docs/schema/`](docs/schema/), and `cli/tests/interface.rs` fails on an
+      unannounced change (0.1.0-alpha.36). The release clock of the other items
+      starts there.
 - [ ] **Measured toolchain compatibility** (below, under Now) is published.
 - [ ] **CI you can trust.** Green on Linux and macOS without reruns for two
       releases in a row.
@@ -63,7 +66,7 @@ backend, learn mode, and Linux hosts without user namespaces where
       rootfs, virtio-fs shares, the egress broker over vsock, and VM-size resource
       caps. See [`docs/microvm-backend.md`](docs/microvm-backend.md).
 - [ ] **Path-scoped unix sockets on Linux.** `network.allowUnixSockets` with
-      paths works on macOS; Linux refuses the policy (exit 78) because its
+      paths works on macOS; Linux refuses the policy (exit 125) because its
       seccomp filter for `AF_UNIX` is all or nothing. Use Landlock's unix-socket
       right where the kernel has it, keep refusing where it doesn't, and have
       `explain` and `why` say which case applies.

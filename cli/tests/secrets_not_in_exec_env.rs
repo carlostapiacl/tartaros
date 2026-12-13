@@ -172,7 +172,7 @@ fn a_secret_another_process_exposes_refuses_the_run() {
     let allowed = run(&["--allow-exposed-secrets"]);
     let _ = holder.kill();
     let _ = holder.wait();
-    assert_eq!(refused.status.code(), Some(78), "{err}");
+    assert_eq!(refused.status.code(), Some(125), "{err}");
     assert!(err.contains(&format!("GH_TOKEN in pid {}", holder.id())), "{err}");
     assert!(!err.contains(EXPOSED), "the refusal must not print the value: {err}");
     assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));

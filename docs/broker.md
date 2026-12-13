@@ -47,7 +47,7 @@ What the broker guarantees:
   `allow_internal = true`. `[[broker.inject]]` (`host`, `header`, `value_env`) adds
   a header to plain-HTTP requests forwarded to that host.
 - A secret named by `value_env` or `token_env` that is not set refuses the run
-  (exit 78).
+  (exit 125).
 
 Limits:
 
@@ -79,7 +79,7 @@ holding the value. seisin's `key_mode = "inject"` writes them.
 ```
 
 - **The value** is read from the launcher's environment by name, at `run` (unset:
-  exit 78). The agent's `GH_TOKEN` is a sentinel, `fake_value_<uuid4>` padded to the
+  exit 125). The agent's `GH_TOKEN` is a sentinel, `fake_value_<uuid4>` padded to the
   real value's length, **even with `--inherit-env`**: the sentinel is set after
   everything else the environment passes. The map lives in the broker's memory only.
 - **The swap** happens only on egress to the credential's own `injectHosts`: there
@@ -125,7 +125,7 @@ What it costs and what it does not do:
   the broker cannot reproduce is refused (403): an `aws-chunked` streaming body, a
   presigned URL and SigV4a. A session token is masked like any variable. Ported
   from sandbox-runtime's signer and checked against AWS's documented example.
-- **Refused by name (exit 78):** `credentials.files`, a mode
+- **Refused by name (exit 125):** `credentials.files`, a mode
   other than `mask`, a credential with no `injectHosts` or one `allowedDomains` does
   not cover, `tlsTerminate` without credentials, and a CA of the caller's
   (`tlsTerminate.caCertPath`).
@@ -171,7 +171,7 @@ own field: sandbox-runtime filters requests with a callback, not a setting).
   prefix matches at a segment boundary (`/repos/acme` is not `/repos/acme-evil`),
   and a path spelled differently from the prefix (another case, percent-encoded
   letters) does not match. The query is not part of the path.
-- **Refused before the run (exit 78):** a rule for a host that is not an allowed
+- **Refused before the run (exit 125):** a rule for a host that is not an allowed
   domain, one that `tlsTerminate.excludeDomains` excludes (its requests could not
   be read), and a rule written wrong (a lower-case method, a prefix with `..`).
 - It is a MITM over those hosts, with the costs said above for masked credentials:
@@ -208,7 +208,7 @@ What tartaros cannot clean is **the other processes**: the launcher, or anything
 started from a shell that exported the secret (`export GH_TOKEN=…` hands it to
 every child: an editor, a `node` server, another agent), keeps it in its own exec
 record. So after the re-exec and before the agent exists, tartaros reads every
-record it can, as the agent could, and **refuses the run (exit 78)** when one holds
+record it can, as the agent could, and **refuses the run (exit 125)** when one holds
 a run's secret, naming the variable and the process, never the value. On Linux a run
 that hides other processes (`--isolate-pids`, `--isolate-proc`) is not checked; values
 shorter than 8 bytes are not looked for. `--allow-exposed-secrets` runs anyway. The

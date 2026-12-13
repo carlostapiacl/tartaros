@@ -5,6 +5,51 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The interface is written down and versioned** ([`docs/interface.md`](docs/interface.md)):
+  the flags, the `--settings` file, the exit codes, `explain --json` and the effect log, each
+  JSON document with a published JSON Schema (`docs/schema/`, also printed by the new
+  `tartaros schema explain|settings|effect`). A change that breaks a reader now ships first as a
+  deprecation, and `cli/tests/interface.rs` fails on one that is not made in the document too.
+  It extends what launchers already read instead of inventing a format: sandbox-runtime's
+  settings, the exit codes of `env`, `timeout` and `docker run`, JSON Schema 2020-12, and a
+  mapping of effect events onto OCSF.
+- **Exit codes of `run` follow `env(1)`, `timeout(1)` and `docker run`.** tartaros's own
+  failures exit 125 (a bad command line, a policy this host cannot enforce, a failure to
+  start), a command that cannot be executed 126 and one that is not found 127, so none of them
+  passes for the command's own code. They were 78, 2 and 1, and a missing command on macOS came
+  back as 71 from `sandbox-exec`. The command's code, 128+N for a signal and 124 for a timeout
+  are unchanged. Other subcommands exit 0, 1 or 2; `explain` exits 1 (was 78) for a policy
+  `run` would refuse.
+- **`explain --json` has the shape of schema version 1:** `$schema`, `schema_version` and
+  `tool {name, version, backend}` say what it is; `confinement` (the launcher status contract)
+  is unchanged; `enforcement` is a list of `{code, level, message}` instead of sentences;
+  `warnings` lists deprecations; the policy is grouped into `filesystem`, `trust_handoff`,
+  `network` (with `egress: none|allowlist|any` in place of a debug string), `ssh`, `isolation`,
+  `environment` and `limits`. `tartaros` and `blocked` are gone (`tool.version`,
+  `confinement.refused`).
+- **Effect events carry `"v":1`**, the version of their format.
+
+### Added
+
+- **tartaros's own settings fields have a top-level `tartaros` object:**
+  `tartaros.trustHandoff.{allow, exempt, scratch}` and `tartaros.requestRules`.
+  sandbox-runtime drops unknown keys inside `filesystem` and `network` without a word, so a
+  file read by both lost them there; a `$schema` key is accepted too.
+
+### Deprecated
+
+- `filesystem.handoffAllow`, `filesystem.handoffExempt`, `filesystem.handoffScratch` and
+  `network.requestRules` in a settings file: they still work in this release, with a notice
+  on stderr and in `explain --json` `warnings`.
+
+### Fixed
+
+- **`explain` agrees with `run` on what this host refuses.** It checked only what the host
+  lacks, so on macOS a policy with `--max-mem` was reported active and then refused by `run`.
+  It now makes the same backend validation `run` makes first.
+
 ## [0.1.0-alpha.35] — 2026-12-13
 
 ### Fixed

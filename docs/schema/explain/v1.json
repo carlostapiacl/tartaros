@@ -1,0 +1,167 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://carlostapiacl.github.io/tartaros/schema/explain/v1.json",
+  "title": "tartaros explain --json, version 1",
+  "description": "What a tartaros policy grants and what this host enforces, before anything runs. A reader ignores fields it does not know; null means unknown or not applicable, never false. A minor schema_version only adds fields; anything that breaks a reader takes a new major version and a new URI. See docs/interface.md.",
+  "type": "object",
+  "required": ["$schema", "schema_version", "tool", "confinement", "enforcement", "warnings", "filesystem", "trust_handoff", "network", "isolation", "environment", "limits"],
+  "properties": {
+    "$schema": { "const": "https://carlostapiacl.github.io/tartaros/schema/explain/v1.json" },
+    "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+$" },
+    "tool": {
+      "type": "object",
+      "required": ["name", "version", "backend"],
+      "properties": {
+        "name": { "const": "tartaros" },
+        "version": { "type": "string" },
+        "backend": { "type": "string", "description": "OS and mechanisms, for people; the machine-readable engine is confinement.engine." }
+      }
+    },
+    "confinement": {
+      "type": "object",
+      "description": "The launcher status contract (goose#12805): would `run` confine this command on this host, and how.",
+      "required": ["active", "engine", "covers", "refused", "readonly"],
+      "properties": {
+        "active": { "type": "boolean", "description": "False exactly when `run` would refuse on this host (exit 125)." },
+        "engine": { "type": "string", "examples": ["landlock+seccomp", "seatbelt"] },
+        "landlock_abi": { "type": ["integer", "null"] },
+        "covers": { "const": "process-tree", "description": "The command and every process it starts." },
+        "refused": { "type": ["string", "null"], "description": "Why `run` would refuse; null when active." },
+        "readonly": {
+          "type": "array",
+          "description": "Each write deny as given, whether this run holds it, and what holding it costs.",
+          "items": {
+            "type": "object",
+            "required": ["path", "held", "note"],
+            "properties": {
+              "path": { "type": "string" },
+              "held": { "type": "boolean" },
+              "note": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
+    "enforcement": {
+      "type": "array",
+      "description": "What holds on this host and how strongly. code and level are the contract; message is for people and may change.",
+      "items": {
+        "type": "object",
+        "required": ["code", "level", "message"],
+        "properties": {
+          "code": { "type": "string", "pattern": "^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*$" },
+          "level": { "enum": ["guaranteed", "best-effort", "partial", "off", "unavailable", "refused", "info"] },
+          "message": { "type": "string" }
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "description": "Deprecations in this invocation: a field or flag that still works and will go.",
+      "items": {
+        "type": "object",
+        "required": ["code", "message"],
+        "properties": { "code": { "type": "string" }, "message": { "type": "string" } }
+      }
+    },
+    "profile": { "type": ["string", "null"] },
+    "role": { "type": ["string", "null"] },
+    "filesystem": {
+      "type": "object",
+      "required": ["writable_roots", "write_denied", "read_denied", "read_allowed", "private_tmp"],
+      "properties": {
+        "writable_roots": { "$ref": "#/$defs/paths" },
+        "write_denied": { "$ref": "#/$defs/paths" },
+        "read_denied": { "$ref": "#/$defs/paths" },
+        "read_allowed": { "$ref": "#/$defs/paths" },
+        "private_tmp": { "type": "boolean" }
+      }
+    },
+    "trust_handoff": {
+      "type": "object",
+      "description": "Files another tool runs or trusts later, protected at any depth under each writable root.",
+      "required": ["names", "allowed", "git", "home", "nested_checked", "exempt", "scratch"],
+      "properties": {
+        "names": { "$ref": "#/$defs/strings" },
+        "allowed": { "$ref": "#/$defs/strings" },
+        "git": { "$ref": "#/$defs/strings" },
+        "home": { "$ref": "#/$defs/strings" },
+        "nested_checked": { "type": "boolean" },
+        "exempt": { "$ref": "#/$defs/paths" },
+        "scratch": { "$ref": "#/$defs/paths" }
+      }
+    },
+    "network": {
+      "type": "object",
+      "required": ["egress", "allowed_domains", "permissions", "request_rules", "masked_credentials", "local_ports", "listen_ports", "listen_any", "deny_unix_sockets"],
+      "properties": {
+        "egress": { "enum": ["none", "allowlist", "any"], "description": "none: no outbound traffic; allowlist: only through the egress broker to allowed_domains; any: unrestricted." },
+        "allowed_domains": { "$ref": "#/$defs/strings" },
+        "permissions": {
+          "type": "array",
+          "items": { "type": "object", "required": ["host", "port"], "properties": { "host": { "type": "string" }, "port": { "type": ["integer", "null"] } } }
+        },
+        "request_rules": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["host", "methods", "paths"],
+            "properties": { "host": { "type": "string" }, "methods": { "$ref": "#/$defs/strings" }, "paths": { "$ref": "#/$defs/strings" } }
+          }
+        },
+        "masked_credentials": {
+          "type": "array",
+          "items": { "type": "object", "required": ["name", "hosts"], "properties": { "name": { "type": "string" }, "hosts": { "$ref": "#/$defs/strings" } } }
+        },
+        "local_ports": { "type": "array", "items": { "type": "integer" } },
+        "listen_ports": { "type": "array", "items": { "type": "integer" } },
+        "listen_any": { "type": "boolean" },
+        "deny_unix_sockets": { "type": "boolean" }
+      }
+    },
+    "ssh": {
+      "type": "object",
+      "properties": {
+        "keys": { "$ref": "#/$defs/paths" },
+        "agent": { "type": "boolean" },
+        "known_hosts": { "type": ["string", "null"] }
+      }
+    },
+    "isolation": {
+      "type": "object",
+      "required": ["pids", "network", "process_info", "syscalls_strict"],
+      "description": "What the policy asks for; what this host gives is in enforcement.",
+      "properties": {
+        "pids": { "type": "boolean" },
+        "network": { "type": "boolean" },
+        "process_info": { "type": "boolean" },
+        "syscalls_strict": { "type": "boolean" }
+      }
+    },
+    "strict": { "type": "boolean" },
+    "environment": {
+      "type": "object",
+      "required": ["inherit", "allowlist", "passthrough"],
+      "description": "Variable NAMES only: a value given with --env KEY=VALUE is never printed.",
+      "properties": {
+        "inherit": { "type": "boolean" },
+        "allowlist": { "$ref": "#/$defs/strings" },
+        "passthrough": { "$ref": "#/$defs/strings" }
+      }
+    },
+    "limits": {
+      "type": "object",
+      "required": ["timeout_secs", "max_memory_bytes", "max_processes", "max_cpu_secs"],
+      "properties": {
+        "timeout_secs": { "type": ["integer", "null"] },
+        "max_memory_bytes": { "type": ["integer", "null"] },
+        "max_processes": { "type": ["integer", "null"] },
+        "max_cpu_secs": { "type": ["integer", "null"] }
+      }
+    }
+  },
+  "$defs": {
+    "strings": { "type": "array", "items": { "type": "string" } },
+    "paths": { "type": "array", "items": { "type": "string" } }
+  }
+}

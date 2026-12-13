@@ -81,14 +81,14 @@ fn a_grant_with_a_pattern_is_refused() {
     ] {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         let out = run(&a, "true");
-        assert_eq!(out.status.code(), Some(78), "{args:?} was not refused");
+        assert_eq!(out.status.code(), Some(125), "{args:?} was not refused");
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(err.contains("glob pattern") && err.contains(a[a.len() - 2]), "{args:?}: {err}");
     }
     let cfg = dir.join("policy.toml");
     std::fs::write(&cfg, format!("writable_roots = [\"{w}/*\"]\n")).unwrap();
     let out = run(&["--config", &s(&cfg)], "true");
-    assert_eq!(out.status.code(), Some(78), "a writable_roots pattern was not refused");
+    assert_eq!(out.status.code(), Some(125), "a writable_roots pattern was not refused");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -107,9 +107,9 @@ fn a_single_star_or_read_pattern_is_held_on_macos_and_refused_on_linux() {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        assert_eq!(write_star.status.code(), Some(78), "a single-* write deny was not refused");
+        assert_eq!(write_star.status.code(), Some(125), "a single-* write deny was not refused");
         assert!(String::from_utf8_lossy(&write_star.stderr).contains("--write-deny"));
-        assert_eq!(read_any.status.code(), Some(78), "an any-depth read deny was not refused");
+        assert_eq!(read_any.status.code(), Some(125), "an any-depth read deny was not refused");
         assert!(String::from_utf8_lossy(&read_any.stderr).contains("--read-deny"));
         assert_eq!(std::fs::read_to_string(ws.join("src/f.txt")).unwrap(), "before\n");
     }

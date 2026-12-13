@@ -336,34 +336,38 @@ pub fn host_blocks_run(policy: &Policy) -> Option<String> {
 /// Resolve what this policy actually enforces on macOS (Seatbelt + RLIMIT), so a
 /// user can verify guarantees before running. The Linux-only hardening knobs are
 /// reported UNSUPPORTED here (validate() also refuses them — never silent).
-pub fn enforcement_report(policy: &Policy) -> Vec<String> {
+pub fn enforcement_report(policy: &Policy) -> Vec<tartaros_core::Enforcement> {
+    use tartaros_core::Level::*;
+    fn e(code: &'static str, level: tartaros_core::Level, m: impl Into<String>) -> tartaros_core::Enforcement {
+        tartaros_core::Enforcement::new(code, level, m)
+    }
     let mut out = vec![
-        "filesystem / trust-handoff: GUARANTEED (Seatbelt)".to_string(),
-        "network (default-deny + per-port): GUARANTEED (Seatbelt)".to_string(),
+        e("filesystem", Guaranteed, "filesystem / trust-handoff: GUARANTEED (Seatbelt)"),
+        e("network.tcp", Guaranteed, "network (default-deny + per-port): GUARANTEED (Seatbelt)"),
     ];
     if !policy.listen_ports.is_empty() {
-        out.push(format!(
+        out.push(e("network.listen", Info, format!(
             "listen ports {:?}: reachable from the host, and from the LAN when bound to 0.0.0.0 (Seatbelt scopes the port, not the address)",
             policy.listen_ports
-        ));
+        )));
     }
     if policy.max_memory_bytes.is_some() {
-        out.push("memory cap (--max-mem): NOT AVAILABLE on macOS — Darwin does not enforce RLIMIT_AS; the run is refused (use Linux/cgroup)".into());
+        out.push(e("limits.memory", Refused, "memory cap (--max-mem): NOT AVAILABLE on macOS — Darwin does not enforce RLIMIT_AS; the run is refused (use Linux/cgroup)"));
     }
     if policy.max_processes.is_some() {
-        out.push("process cap (--max-procs): BEST-EFFORT (RLIMIT_NPROC — no cgroup on macOS; note RLIMIT_NPROC is PER-USER on Darwin, so a value below your machine's current process count makes the agent fail to fork — set it high, or use Linux/cgroup pids.max)".into());
+        out.push(e("limits.processes", BestEffort, "process cap (--max-procs): BEST-EFFORT (RLIMIT_NPROC — no cgroup on macOS; note RLIMIT_NPROC is PER-USER on Darwin, so a value below your machine's current process count makes the agent fail to fork — set it high, or use Linux/cgroup pids.max)"));
     }
     if policy.max_cpu_secs.is_some() {
-        out.push("cpu cap (--max-cpu): GUARANTEED (RLIMIT_CPU)".into());
+        out.push(e("limits.cpu", Guaranteed, "cpu cap (--max-cpu): GUARANTEED (RLIMIT_CPU)"));
     }
-    for (flag, on) in [
-        ("--isolate-pids", policy.isolate_pids),
-        ("--isolate-net", policy.isolate_network),
-        ("--seccomp-strict", policy.harden_syscalls),
-        ("--deny-unix", policy.deny_unix_sockets),
+    for (code, flag, on) in [
+        ("isolation.pids", "--isolate-pids", policy.isolate_pids),
+        ("network.namespace", "--isolate-net", policy.isolate_network),
+        ("syscalls.strict", "--seccomp-strict", policy.harden_syscalls),
+        ("network.unix-deny", "--deny-unix", policy.deny_unix_sockets),
     ] {
         if on {
-            out.push(format!("{flag}: UNSUPPORTED on macOS (Seatbelt) — run is refused"));
+            out.push(e(code, Refused, format!("{flag}: UNSUPPORTED on macOS (Seatbelt) — run is refused")));
         }
     }
     out

@@ -76,6 +76,9 @@ impl Outcome {
     }
 }
 
+/// The version of the effect event format, `v` in every JSON line.
+pub const EFFECT_FORMAT_VERSION: u32 = 1;
+
 /// One observed attempt. `action` and `target` are free-form so new collectors
 /// need no change here: e.g. ("connect", "8.8.8.8:53"), ("write", "/etc/hosts"),
 /// ("read", "~/.ssh/id_ed25519"), ("scan", "127.0.0.1:1-1024").
@@ -119,9 +122,11 @@ impl EffectEvent {
 
     /// One JSON object, no trailing newline. Hand-rolled to keep `core`
     /// dependency-free; the field set is stable so external readers can rely on it.
+    /// `v` is the version of the event format (docs/schema/effect/v1.json): a new
+    /// field keeps it, a change that breaks a reader raises it.
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"ts\":{},\"role\":{},\"axis\":\"{}\",\"action\":{},\"target\":{},\"direction\":\"{}\",\"outcome\":\"{}\",\"source\":{}}}",
+            "{{\"v\":{EFFECT_FORMAT_VERSION},\"ts\":{},\"role\":{},\"axis\":\"{}\",\"action\":{},\"target\":{},\"direction\":\"{}\",\"outcome\":\"{}\",\"source\":{}}}",
             self.ts_unix_ms,
             json_str(&self.role),
             self.axis.as_str(),
@@ -435,7 +440,7 @@ mod tests {
             "net/proc",
         );
         let j = e.to_json();
-        assert!(j.starts_with('{') && j.ends_with('}'));
+        assert!(j.starts_with("{\"v\":1,") && j.ends_with('}'));
         assert!(j.contains("\"axis\":\"network\""));
         assert!(j.contains("\"direction\":\"outside\""));
         assert!(j.contains("\"outcome\":\"denied\""));

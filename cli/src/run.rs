@@ -1,6 +1,5 @@
 //! Run the confined command on this OS's backend, with or without the effect log.
 
-use crate::EXIT_POLICY_REFUSED;
 use crate::log::LogSpec;
 use tartaros_core::Policy;
 #[cfg(target_os = "linux")]
@@ -29,13 +28,18 @@ where
     // code, so a caller can tell "refused your policy" from "could not start".
     if let Err(e) = be.validate(policy) {
         eprintln!("tartaros: {}", e.reason);
-        return EXIT_POLICY_REFUSED;
+        return crate::EXIT_NOT_RUN;
+    }
+    if let Err(code) = crate::resolve_command(&cmd[0], &policy.env_passthrough) {
+        let what = if code == crate::EXIT_NOT_FOUND { "not found" } else { "cannot be executed" };
+        eprintln!("tartaros: {}: command {what}", cmd[0]);
+        return code;
     }
     match log {
         Some(spec) => {
             let s = match spec.open() {
                 Ok(s) => s,
-                Err(e) => { eprintln!("tartaros: cannot open log {}: {e}", spec.path); return 1; }
+                Err(e) => { eprintln!("tartaros: cannot open log {}: {e}", spec.path); return crate::EXIT_NOT_RUN; }
             };
             let mut sink = FilterSink::new(s, RecordMode::Boundary);
             let pol = policy.clone();
@@ -47,11 +51,11 @@ where
                 v.push(Box::new(FileCollector::for_policy(pid, &pol)));
                 v
             });
-            match res { Ok(o) => o.exit_code, Err(e) => { eprintln!("tartaros: {}", e.reason); 1 } }
+            match res { Ok(o) => o.exit_code, Err(e) => { eprintln!("tartaros: {}", e.reason); crate::EXIT_NOT_RUN } }
         }
         None => match be.run(policy, cmd) {
             Ok(o) => o.exit_code,
-            Err(e) => { eprintln!("tartaros: {}", e.reason); 1 }
+            Err(e) => { eprintln!("tartaros: {}", e.reason); crate::EXIT_NOT_RUN }
         },
     }
 }
@@ -96,17 +100,17 @@ pub(crate) fn run(policy: &Policy, cmd: &[String], log: Option<&LogSpec>) -> i32
     // enforced, so rather than silently ignore --log we refuse it (fail-closed).
     if log.is_some() {
         eprintln!("tartaros: --log is not available on the Windows backend yet (no effect-log collectors); run without it.");
-        return 2;
+        return crate::EXIT_NOT_RUN;
     }
     if let Err(e) = tartaros_windows::WindowsBackend.validate(policy) {
         eprintln!("tartaros: {}", e.reason);
-        return EXIT_POLICY_REFUSED;
+        return crate::EXIT_NOT_RUN;
     }
     match tartaros_windows::WindowsBackend.run(policy, cmd) {
         Ok(o) => o.exit_code,
         Err(e) => {
             eprintln!("tartaros: {}", e.reason);
-            1
+            crate::EXIT_NOT_RUN
         }
     }
 }
@@ -114,5 +118,5 @@ pub(crate) fn run(policy: &Policy, cmd: &[String], log: Option<&LogSpec>) -> i32
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn run(_policy: &Policy, _cmd: &[String], _log: Option<&LogSpec>) -> i32 {
     eprintln!("tartaros: unsupported OS");
-    1
+    crate::EXIT_NOT_RUN
 }

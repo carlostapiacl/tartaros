@@ -76,6 +76,6 @@ fn rollback_restores_the_roots_and_never_writes_outside() {
         .args(["run", "--snapshot", "--write", &w, "--", "true"])
         .output()
         .unwrap();
-    assert_eq!(inside.status.code(), Some(78), "{}", String::from_utf8_lossy(&inside.stderr));
+    assert_eq!(inside.status.code(), Some(125), "{}", String::from_utf8_lossy(&inside.stderr));
     let _ = fs::remove_dir_all(base);
 }

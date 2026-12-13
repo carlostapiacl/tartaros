@@ -2,7 +2,6 @@
 //! and which rule decides one access.
 
 use tartaros_core::Access;
-use crate::EXIT_POLICY_REFUSED;
 use crate::policy_file::MASKED;
 use std::path::PathBuf;
 use tartaros_core::Policy;
@@ -18,10 +17,20 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
     let json = opts.iter().any(|o| o == "--json");
     let opts: Vec<String> = opts.iter().filter(|o| *o != "--json").cloned().collect();
     let (p, _, profile) = build_policy(&opts, !json); // explain: verbose
+    // The same checks `run` makes before it starts anything: the backend's
+    // validation (a field this backend cannot enforce, such as `--max-mem` on
+    // macOS) and what this host lacks. `confinement.active` is a launcher's
+    // answer to "would `run` refuse?", so it cannot miss either one.
     #[cfg(target_os = "linux")]
-    let blocked = tartaros_linux::host_blocks_run(&p);
+    let blocked = {
+        use tartaros_core::Backend;
+        tartaros_linux::LandlockBackend.validate(&p).err().map(|e| e.reason).or_else(|| tartaros_linux::host_blocks_run(&p))
+    };
     #[cfg(target_os = "macos")]
-    let blocked = tartaros_macos::host_blocks_run(&p);
+    let blocked = {
+        use tartaros_core::Backend;
+        tartaros_macos::SeatbeltBackend.validate(&p).err().map(|e| e.reason).or_else(|| tartaros_macos::host_blocks_run(&p))
+    };
     #[cfg(target_os = "windows")]
     let blocked = {
         use tartaros_core::Backend;
@@ -32,7 +41,7 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
     let blocked = crate::ssh::refusal(&p).map(str::to_owned).or(blocked);
     if json {
         println!("{}", serde_json::to_string_pretty(&explain_json(&p, profile.as_ref(), blocked.as_deref())).unwrap_or_default());
-        exit(if blocked.is_some() { EXIT_POLICY_REFUSED } else { 0 });
+        exit(if blocked.is_some() { 1 } else { 0 });
     }
     if let Some(pr) = profile {
         println!("profile: {} — {}", pr.name(), pr.tier());
@@ -48,7 +57,7 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
     // contract as `run`, just without spawning anything.
     if let Some(reason) = blocked {
         eprintln!("\ntartaros: this host cannot enforce this policy: {reason}");
-        exit(EXIT_POLICY_REFUSED);
+        crate::exit_refused();
     }
     exit(0);
 }
@@ -63,7 +72,7 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
 pub(crate) fn cmd_why(opts: &[String]) -> ! {
     let usage = || -> ! {
         eprintln!("tartaros: usage: tartaros why read|write PATH [policy options]");
-        exit(2);
+        crate::exit_usage();
     };
     let write = match opts.first().map(String::as_str) {
         Some("read") => false,
@@ -97,9 +106,17 @@ pub(crate) fn cmd_why(opts: &[String]) -> ! {
 
 /// Print exactly what a policy grants, without running anything — so a security
 /// team can audit a profile before deploying it.
-/// `explain --json`: what `explain` prints, as data. Paths as strings, the
-/// environment by NAME only (a `--env KEY=VALUE` value is never shown), and the
-/// trust-handoff set as the names protected at any depth under each root.
+/// The JSON Schema `explain --json` follows, and its version. A minor version
+/// only adds; a change that breaks a reader takes a new major and a new URI, after
+/// a release that warns (docs/interface.md § Versions).
+pub(crate) const EXPLAIN_SCHEMA: &str = "https://carlostapiacl.github.io/tartaros/schema/explain/v1.json";
+pub(crate) const EXPLAIN_SCHEMA_VERSION: &str = "1.0";
+
+/// `explain --json`: what `explain` prints, as data (docs/interface.md §
+/// explain --json). Paths as strings, the environment by NAME only (a `--env
+/// KEY=VALUE` value is never shown), and the trust-handoff set as the names
+/// protected at any depth under each root. A reader ignores a field it does not
+/// know; `null` means unknown or not applicable, never "no".
 fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) -> serde_json::Value {
     let paths = |v: &[std::path::PathBuf]| v.iter().map(|x| x.display().to_string()).collect::<Vec<_>>();
     let masked = MASKED.get().map(|m| {
@@ -110,7 +127,7 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
     #[cfg(target_os = "linux")]
     let enforcement = tartaros_linux::enforcement_report(p);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let enforcement: Vec<String> = Vec::new();
+    let enforcement: Vec<tartaros_core::Enforcement> = Vec::new();
     #[cfg(target_os = "linux")]
     let (engine, abi) = ("landlock+seccomp", tartaros_linux::landlock_abi());
     #[cfg(target_os = "macos")]
@@ -127,9 +144,18 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
         let note: Option<String> = None;
         serde_json::json!({ "path": r.path.display().to_string(), "held": blocked.is_none(), "note": note })
     }).collect::<Vec<_>>();
+    // Where the command's traffic may go: nowhere, only through the egress broker
+    // to the allowed domains, or anywhere.
+    let egress = match p.network {
+        Some(tartaros_core::Network::Allowed) => "any",
+        Some(tartaros_core::Network::ProxyOnly(_)) => "allowlist",
+        _ if !p.allow_domains.is_empty() => "allowlist",
+        _ => "none",
+    };
     serde_json::json!({
-        "tartaros": env!("CARGO_PKG_VERSION"),
-        "backend": backend_os(),
+        "$schema": EXPLAIN_SCHEMA,
+        "schema_version": EXPLAIN_SCHEMA_VERSION,
+        "tool": { "name": "tartaros", "version": env!("CARGO_PKG_VERSION"), "backend": backend_os() },
         // The short answer for a launcher that shows or logs whether a command is
         // confined (goose#12805): `active` is false exactly when `run` would refuse
         // on this host, with the reason in `refused`. The confinement covers the
@@ -143,28 +169,21 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
             "refused": blocked,
             "readonly": readonly,
         },
+        // What holds on this host and how strongly: `code` and `level` are the
+        // contract, `message` is for people.
+        "enforcement": enforcement.iter().map(|e| serde_json::json!({
+            "code": e.code, "level": e.level.as_str(), "message": e.message,
+        })).collect::<Vec<_>>(),
+        "warnings": crate::warnings().iter().map(|(code, message)| serde_json::json!({ "code": code, "message": message })).collect::<Vec<_>>(),
         "profile": profile.map(|pr| pr.name()),
         "role": p.role,
-        "network": format!("{:?}", p.network),
-        "egress_domains": p.allow_domains,
-        "egress_permissions": crate::egress::permissions(&p.allow_domains)
-            .map(|(host, port)| serde_json::json!({ "host": host, "port": port })).collect::<Vec<_>>(),
-        "ssh": {
-            "keys": paths(&p.ssh_keys),
-            "agent": p.ssh_agent,
-            "known_hosts": p.ssh_known_hosts.as_ref().map(|p| p.display().to_string()),
+        "filesystem": {
+            "writable_roots": paths(&p.writable_roots),
+            "write_denied": p.fs_rules.iter().filter(|r| r.access == Access::Deny).map(|r| r.path.display().to_string()).collect::<Vec<_>>(),
+            "read_denied": paths(&p.read_denies),
+            "read_allowed": paths(&p.read_allows),
+            "private_tmp": p.private_tmp,
         },
-        "masked_credentials": masked,
-        "request_rules": REQUEST_RULES.lock().unwrap().iter()
-            .map(|r| serde_json::json!({ "host": r.host, "methods": r.methods, "paths": r.paths }))
-            .collect::<Vec<_>>(),
-        "local_ports": p.local_ports,
-        "listen_ports": p.listen_ports,
-        "listen_any": p.listen_any,
-        "writable_roots": paths(&p.writable_roots),
-        "write_denied": p.fs_rules.iter().filter(|r| r.access == Access::Deny).map(|r| r.path.display().to_string()).collect::<Vec<_>>(),
-        "read_denied": paths(&p.read_denies),
-        "read_allowed": paths(&p.read_allows),
         "trust_handoff": {
             "names": p.handoff_config_names(),
             "allowed": p.handoff_allow,
@@ -174,13 +193,32 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
             "exempt": paths(&p.handoff_exempt),
             "scratch": paths(&p.handoff_scratch),
         },
-        "isolate_pids": p.isolate_pids,
-        "isolate_network": p.isolate_network,
-        "isolate_process_info": p.isolate_process_info,
-        "harden_syscalls": p.harden_syscalls,
+        "network": {
+            "egress": egress,
+            "allowed_domains": p.allow_domains,
+            "permissions": crate::egress::permissions(&p.allow_domains)
+                .map(|(host, port)| serde_json::json!({ "host": host, "port": port })).collect::<Vec<_>>(),
+            "request_rules": REQUEST_RULES.lock().unwrap().iter()
+                .map(|r| serde_json::json!({ "host": r.host, "methods": r.methods, "paths": r.paths }))
+                .collect::<Vec<_>>(),
+            "masked_credentials": masked,
+            "local_ports": p.local_ports,
+            "listen_ports": p.listen_ports,
+            "listen_any": p.listen_any,
+            "deny_unix_sockets": p.deny_unix_sockets,
+        },
+        "ssh": {
+            "keys": paths(&p.ssh_keys),
+            "agent": p.ssh_agent,
+            "known_hosts": p.ssh_known_hosts.as_ref().map(|p| p.display().to_string()),
+        },
+        "isolation": {
+            "pids": p.isolate_pids,
+            "network": p.isolate_network,
+            "process_info": p.isolate_process_info,
+            "syscalls_strict": p.harden_syscalls,
+        },
         "strict": p.strict,
-        "private_tmp": p.private_tmp,
-        "deny_unix_sockets": p.deny_unix_sockets,
         "environment": {
             "inherit": p.inherit_env,
             "allowlist": tartaros_core::ENV_ALLOWLIST,
@@ -192,8 +230,6 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
             "max_processes": p.max_processes,
             "max_cpu_secs": p.max_cpu_secs,
         },
-        "enforcement": enforcement,
-        "blocked": blocked,
     })
 }
 

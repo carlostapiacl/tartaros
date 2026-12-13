@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://carlostapiacl.github.io/tartaros/schema/effect/v1.json",
+  "title": "tartaros effect event, version 1",
+  "description": "One line of `--log` / `--egress-log` in jsonl format: one observed attempt by the confined process tree. A reader ignores fields it does not know; a change that breaks a reader raises v. The otlp format carries the same fields as effect.* attributes of an OpenTelemetry log record. See docs/interface.md and CATALOG.md.",
+  "type": "object",
+  "required": ["v", "ts", "role", "axis", "action", "target", "direction", "outcome", "source"],
+  "properties": {
+    "v": { "const": 1 },
+    "ts": { "type": "integer", "description": "Unix time in milliseconds." },
+    "role": { "type": "string" },
+    "axis": { "enum": ["file", "network", "secret", "process", "mcp", "other"] },
+    "action": { "type": "string", "examples": ["connect", "write", "read", "exec", "scan"] },
+    "target": { "type": "string" },
+    "direction": { "enum": ["within", "outside", "unknown"] },
+    "outcome": { "enum": ["attempted", "allowed", "denied"] },
+    "source": { "type": "string", "description": "The collector that saw it, such as net/proc or seatbelt-log." }
+  }
+}

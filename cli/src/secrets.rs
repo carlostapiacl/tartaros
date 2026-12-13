@@ -5,13 +5,9 @@
 #[cfg(unix)]
 use crate::policy_file::BROKER;
 #[cfg(unix)]
-use crate::EXIT_POLICY_REFUSED;
-#[cfg(unix)]
 use crate::policy_file::MASKED;
 #[cfg(unix)]
 use tartaros_core::Policy;
-#[cfg(unix)]
-use std::process::exit;
 
 /// Secrets this process was handed through a pipe by its own clean re-exec
 /// (`reexec_without_secrets`), by variable name. Read with [`secret_var`].
@@ -40,7 +36,7 @@ pub(crate) fn take_secrets_from_pipe() {
     let mut buf = Vec::new();
     if f.read_to_end(&mut buf).is_err() {
         eprintln!("tartaros: cannot read the secrets handed over the re-exec");
-        exit(1);
+        crate::exit_refused();
     }
     drop(f); // closes the fd: the agent never inherits it
     let parts: Vec<&[u8]> = buf.split(|b| *b == 0).collect();
@@ -99,7 +95,7 @@ pub(crate) fn reexec_without_secrets() {
     let mut fds = [0i32; 2];
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
         eprintln!("tartaros: cannot hand the secrets to a clean re-exec: {}", std::io::Error::last_os_error());
-        exit(1);
+        crate::exit_refused();
     }
     let (r, w) = (unsafe { std::fs::File::from_raw_fd(fds[0]) }, unsafe { std::fs::File::from_raw_fd(fds[1]) });
     let mut payload = Vec::new();
@@ -113,12 +109,12 @@ pub(crate) fn reexec_without_secrets() {
     // credentials; larger refuses rather than blocking before the exec.
     if payload.len() > 16 * 1024 {
         eprintln!("tartaros: the run's secrets are larger than 16 KiB; refusing to hand them over");
-        exit(EXIT_POLICY_REFUSED);
+        crate::exit_refused();
     }
     let mut w = w;
     if w.write_all(&payload).is_err() {
         eprintln!("tartaros: cannot hand the secrets to a clean re-exec");
-        exit(1);
+        crate::exit_refused();
     }
     drop(w);
     // The read end must survive the exec; everything else keeps CLOEXEC.
@@ -128,7 +124,7 @@ pub(crate) fn reexec_without_secrets() {
     }
     let exe = std::env::current_exe().unwrap_or_else(|e| {
         eprintln!("tartaros: cannot find its own binary for a clean re-exec: {e}");
-        exit(1);
+        crate::exit_refused();
     });
     let names: Vec<&String> = present.iter().map(|(k, _)| k).collect();
     let env: Vec<(String, String)> = std::env::vars().filter(|(k, _)| !names.contains(&k)).collect();
@@ -139,7 +135,7 @@ pub(crate) fn reexec_without_secrets() {
         .env(SECRETS_FD_VAR, r.as_raw_fd().to_string())
         .exec();
     eprintln!("tartaros: clean re-exec failed: {err}");
-    exit(1);
+    crate::exit_refused();
 }
 
 /// Set by `--allow-exposed-secrets`: run even when another process's exec
@@ -198,7 +194,7 @@ fn exec_records() -> Vec<(u32, String, Vec<u8>)> {
     out
 }
 
-/// Refuse the run (exit 78) when another process's exec record holds one of its
+/// Refuse the run (exit 125) when another process's exec record holds one of its
 /// secrets: the agent could read it there, and the masked credential or the
 /// broker would hide nothing. Most often the launcher: a shell that `export`ed
 /// the value, or named it on its command line. On Linux a run that hides other
@@ -244,5 +240,5 @@ pub(crate) fn refuse_exposed_secrets(p: &Policy) {
         "tartaros: refusing to run. Give the value to tartaros's environment only (`VAR=\"$(…)\" tartaros run …`, \
          not `export`), or pass --allow-exposed-secrets"
     );
-    exit(EXIT_POLICY_REFUSED);
+    crate::exit_refused();
 }

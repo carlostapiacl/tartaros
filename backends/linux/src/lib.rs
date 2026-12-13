@@ -16,6 +16,7 @@
 //! stub so the workspace still builds during development.
 
 use tartaros_core::{
+    Enforcement,
     Backend, Collector, EffectSink, Policy, PolicyError, RunError, RunOutcome,
 };
 #[cfg(target_os = "linux")]
@@ -1881,74 +1882,78 @@ pub fn host_blocks_run(policy: &Policy) -> Option<String> {
 
 /// Resolve what this policy will ACTUALLY enforce on THIS host, so a user can
 /// verify guarantees before running instead of relying on stderr warnings
-/// (adversarial-audit: queryable `AppliedPolicy`). Each line is
-/// `<knob>: <GUARANTEED|BEST-EFFORT|PARTIAL|UNAVAILABLE> (<how>)`.
+/// (adversarial-audit: queryable `AppliedPolicy`). Each entry has a stable
+/// `code`, a `level` and a message saying how.
 #[cfg(target_os = "linux")]
-pub fn enforcement_report(policy: &Policy) -> Vec<String> {
+pub fn enforcement_report(policy: &Policy) -> Vec<Enforcement> {
+    use tartaros_core::Level::*;
     use tartaros_core::Network;
+    fn e(code: &'static str, level: tartaros_core::Level, m: impl Into<String>) -> Enforcement {
+        Enforcement::new(code, level, m)
+    }
     let mut out = Vec::new();
     out.push(if landlock_probe::landlock_fs_supported() {
-        "filesystem / trust-handoff: GUARANTEED (Landlock)".into()
+        e("filesystem", Guaranteed, "filesystem / trust-handoff: GUARANTEED (Landlock)")
     } else {
-        "filesystem / trust-handoff: UNAVAILABLE (needs Linux >= 5.13) — run aborts".into()
+        e("filesystem", Unavailable, "filesystem / trust-handoff: UNAVAILABLE (needs Linux >= 5.13) — run aborts")
     });
     let net_denied = matches!(policy.network, Some(Network::Denied));
     if net_denied || !policy.local_ports.is_empty() || !policy.listen_ports.is_empty() {
         out.push(if landlock_probe::landlock_net_supported() {
-            "network (TCP, per-port): GUARANTEED (Landlock ABI v4+)".into()
+            e("network.tcp", Guaranteed, "network (TCP, per-port): GUARANTEED (Landlock ABI v4+)")
         } else {
-            "network (TCP): UNAVAILABLE (needs Linux >= 6.7) — run aborts when denial is required".into()
+            e("network.tcp", Unavailable, "network (TCP): UNAVAILABLE (needs Linux >= 6.7) — run aborts when denial is required")
         });
     }
     if policy.isolate_network {
-        out.push("network (all protocols off): GUARANTEED via network namespace if CAP_SYS_ADMIN — run aborts otherwise".into());
+        out.push(e("network.namespace", Guaranteed, "network (all protocols off): GUARANTEED via network namespace if CAP_SYS_ADMIN — run aborts otherwise"));
     }
     let cg = cgroup::cgroup_usable();
     if policy.max_processes.is_some() {
         out.push(if cg {
-            "process cap (--max-procs): GUARANTEED (cgroup pids.max, root-proof)".into()
+            e("limits.processes", Guaranteed, "process cap (--max-procs): GUARANTEED (cgroup pids.max, root-proof)")
         } else {
-            "process cap (--max-procs): BEST-EFFORT (RLIMIT_NPROC — bypassable by root; no usable cgroup here)".into()
+            e("limits.processes", BestEffort, "process cap (--max-procs): BEST-EFFORT (RLIMIT_NPROC — bypassable by root; no usable cgroup here)")
         });
     }
     if policy.max_memory_bytes.is_some() {
         out.push(if cg {
-            "memory cap (--max-mem): GUARANTEED (RLIMIT_AS + cgroup memory.max)".into()
+            e("limits.memory", Guaranteed, "memory cap (--max-mem): GUARANTEED (RLIMIT_AS + cgroup memory.max)")
         } else {
-            "memory cap (--max-mem): PARTIAL (RLIMIT_AS address-space cap only; cgroup memory.max unavailable here)".into()
+            e("limits.memory", Partial, "memory cap (--max-mem): PARTIAL (RLIMIT_AS address-space cap only; cgroup memory.max unavailable here)")
         });
     }
     if policy.max_cpu_secs.is_some() {
-        out.push("cpu cap (--max-cpu): GUARANTEED (RLIMIT_CPU, no capability bypass)".into());
+        out.push(e("limits.cpu", Guaranteed, "cpu cap (--max-cpu): GUARANTEED (RLIMIT_CPU, no capability bypass)"));
     }
     let ns_capable = namespace::mount_ns_capable();
     if ns_capable {
-        out.push("pid isolation: ON by default (private PID namespace + fresh /proc: host processes cannot be seen or signalled; the whole tree dies with the run)".into());
+        out.push(e("isolation.pids", Guaranteed, "pid isolation: ON by default (private PID namespace + fresh /proc: host processes cannot be seen or signalled; the whole tree dies with the run)"));
     } else if policy.isolate_pids {
-        out.push("pid isolation (--isolate-pids): GUARANTEED via namespaces if CAP_SYS_ADMIN — run aborts otherwise".into());
+        out.push(e("isolation.pids", Guaranteed, "pid isolation (--isolate-pids): GUARANTEED via namespaces if CAP_SYS_ADMIN — run aborts otherwise"));
     } else {
-        out.push("pid isolation: OFF (this host forbids namespaces; host processes are visible and a background child can outlive the run)".into());
+        out.push(e("isolation.pids", Off, "pid isolation: OFF (this host forbids namespaces; host processes are visible and a background child can outlive the run)"));
     }
     if policy.isolate_process_info && !ns_capable {
-        out.push("process info (--isolate-proc): GUARANTEED (Landlock read-deny on /proc; also hides the agent's own /proc/self — no namespaces on this host)".into());
+        out.push(e("isolation.process-info", Guaranteed, "process info (--isolate-proc): GUARANTEED (Landlock read-deny on /proc; also hides the agent's own /proc/self — no namespaces on this host)"));
     }
     let no_net_grant = !matches!(policy.network, Some(Network::Allowed))
         && policy.local_ports.is_empty()
         && policy.allow_domains.is_empty()
         && policy.egress_netns.is_none();
     if ns_capable && no_net_grant && !policy.isolate_network {
-        out.push("network namespace: ON by default (no network grant: no egress on any protocol, abstract unix sockets of the host unreachable)".into());
+        out.push(e("network.namespace", Guaranteed, "network namespace: ON by default (no network grant: no egress on any protocol, abstract unix sockets of the host unreachable)"));
     }
     if policy.listen_any {
         out.push(if listen_any_private(policy) {
-            "listen: any TCP port, reachable only from inside the run (its own empty network namespace)".into()
+            e("network.listen", Info, "listen: any TCP port, reachable only from inside the run (its own empty network namespace)")
         } else {
-            format!("listen any: REFUSED on this host. {LISTEN_ANY_REFUSED}")
+            e("network.listen", Refused, format!("listen any: REFUSED on this host. {LISTEN_ANY_REFUSED}"))
         });
     }
     if !policy.listen_ports.is_empty() {
         let private = (ns_capable && no_net_grant) || policy.isolate_network;
-        out.push(format!(
+        out.push(e("network.listen", Info, format!(
             "listen ports {:?}: {}",
             policy.listen_ports,
             if private {
@@ -1956,35 +1961,35 @@ pub fn enforcement_report(policy: &Policy) -> Vec<String> {
             } else {
                 "reachable from the host, and from the LAN when bound to 0.0.0.0 (Landlock scopes the port, not the address)"
             }
-        ));
+        )));
     }
     out.push(if ns_capable {
-        "outside the writable roots: READ-ONLY mounts (chmod, utimes, xattrs refused too); absent handoff paths blocked by read-only placeholders; read-denied dirs hidden".into()
+        e("filesystem.outside-roots", Guaranteed, "outside the writable roots: READ-ONLY mounts (chmod, utimes, xattrs refused too); absent handoff paths blocked by read-only placeholders; read-denied dirs hidden")
     } else {
-        "outside the writable roots: Landlock only (chmod, utimes and xattrs are not mediated; absent top-level handoff paths can be created unless the guard below is on — no namespaces on this host)".into()
+        e("filesystem.outside-roots", Partial, "outside the writable roots: Landlock only (chmod, utimes and xattrs are not mediated; absent top-level handoff paths can be created unless the guard below is on — no namespaces on this host)")
     });
     out.push(if handoff_guard_on(policy) {
-        "trust-handoff names made during the run: CHECKED at any depth (seccomp-notify guard; the macOS patterns)".into()
+        e("trust-handoff.created", Guaranteed, "trust-handoff names made during the run: CHECKED at any depth (seccomp-notify guard; the macOS patterns)")
     } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() && !policy.protect_nested_handoff {
-        "trust-handoff names made during the run: NOT CHECKED below the top level (--allow-nested-handoff)".into()
+        e("trust-handoff.created", Off, "trust-handoff names made during the run: NOT CHECKED below the top level (--allow-nested-handoff)")
     } else if policy.trust_handoff_on() && !policy.writable_roots.is_empty() {
-        format!(
+        e("trust-handoff.created", Off, format!(
             "trust-handoff names made during the run: NOT CHECKED below the top level ({})",
             handoffguard::host_blocker().unwrap_or("the guard is unavailable")
-        )
+        ))
     } else {
-        "trust-handoff names made during the run: not checked".into()
+        e("trust-handoff.created", Off, "trust-handoff names made during the run: not checked")
     });
     out.push(if ns_capable {
-        "/dev/shm: PRIVATE (fresh tmpfs in the run's mount namespace)".into()
+        e("isolation.dev-shm", Guaranteed, "/dev/shm: PRIVATE (fresh tmpfs in the run's mount namespace)")
     } else {
-        "/dev/shm: SHARED with the host (this host forbids the mount namespace a private one needs)".into()
+        e("isolation.dev-shm", Off, "/dev/shm: SHARED with the host (this host forbids the mount namespace a private one needs)")
     });
     if policy.harden_syscalls {
-        out.push("seccomp hardening (--seccomp-strict): GUARANTEED (fails closed)".into());
+        out.push(e("syscalls.strict", Guaranteed, "seccomp hardening (--seccomp-strict): GUARANTEED (fails closed)"));
     }
     if policy.deny_unix_sockets {
-        out.push("AF_UNIX deny (--deny-unix): GUARANTEED (seccomp, fails closed)".into());
+        out.push(e("network.unix-deny", Guaranteed, "AF_UNIX deny (--deny-unix): GUARANTEED (seccomp, fails closed)"));
     }
     out
 }

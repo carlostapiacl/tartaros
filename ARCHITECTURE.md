@@ -59,11 +59,11 @@ flowchart TB
 Every collector emits the same event, one JSON object per line:
 
 ```json
-{"ts":1760000000000,"role":"dev","axis":"network","action":"connect",
+{"v":1,"ts":1760000000000,"role":"dev","axis":"network","action":"connect",
  "target":"8.8.8.8:53","direction":"outside","outcome":"attempted","source":"net/proc"}
 ```
 
-The format is the only contract. TartarOS doesn't know who reads it, and a reader
+The format is the only contract ([docs/interface.md](docs/interface.md), [schema](docs/schema/effect/v1.json)). TartarOS doesn't know who reads it, and a reader
 doesn't need to link TartarOS. Collectors observe the process tree, so they also
 see what the policy allowed, which the enforcement layer never reports. The log is
 for visibility and analysis; enforcement is the kernel policy. Axes, collectors and

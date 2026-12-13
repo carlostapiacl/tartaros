@@ -1,0 +1,319 @@
+//! The interface contract (docs/interface.md): what a launcher relies on from one
+//! release to the next. Each test fails on a change to the surface that is not
+//! made in the document and the published schemas too.
+
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+const BIN: &str = env!("CARGO_BIN_EXE_tartaros");
+const DOCS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../docs");
+
+fn tmp(tag: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("tartaros-interface-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn tartaros(args: &[&str]) -> Output {
+    Command::new(BIN).args(args).output().expect("run tartaros")
+}
+
+fn schema(name: &str) -> serde_json::Value {
+    let text = std::fs::read_to_string(format!("{DOCS}/schema/{name}/v1.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+fn assert_valid(schema: &serde_json::Value, doc: &serde_json::Value) {
+    let v = jsonschema::draft202012::new(schema).expect("a valid JSON Schema");
+    let errors: Vec<String> = v.iter_errors(doc).map(|e| format!("{} at {}", e, e.instance_path())).collect();
+    assert!(errors.is_empty(), "{errors:#?}\nin {doc:#}");
+}
+
+/// Every field the document has is one the schema describes: a reader ignores
+/// unknown fields, but tartaros does not emit one without publishing it.
+fn assert_described(schema: &serde_json::Value, doc: &serde_json::Value, at: &str) {
+    let schema = match schema.get("$ref").and_then(|r| r.as_str()) {
+        Some(_) => return,
+        None => schema,
+    };
+    if let (Some(props), Some(obj)) = (schema.get("properties").and_then(|p| p.as_object()), doc.as_object()) {
+        for (k, v) in obj {
+            let sub = props.get(k).unwrap_or_else(|| panic!("{at}.{k} is emitted and not in the published schema"));
+            assert_described(sub, v, &format!("{at}.{k}"));
+        }
+    }
+    if let (Some(items), Some(arr)) = (schema.get("items"), doc.as_array()) {
+        for v in arr {
+            assert_described(items, v, &format!("{at}[]"));
+        }
+    }
+}
+
+fn json(out: &Output) -> serde_json::Value {
+    serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+}
+
+/// `tartaros schema NAME` prints the published file byte for byte, and its `$id`
+/// is the URL it is published at.
+#[test]
+fn the_binary_prints_the_published_schemas() {
+    for name in ["explain", "settings", "effect"] {
+        let out = tartaros(&["schema", name]);
+        assert!(out.status.success());
+        let published = std::fs::read_to_string(format!("{DOCS}/schema/{name}/v1.json")).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), published, "{name}");
+        assert_eq!(
+            schema(name)["$id"],
+            format!("https://carlostapiacl.github.io/tartaros/schema/{name}/v1.json"),
+        );
+    }
+    assert_eq!(tartaros(&["schema", "nope"]).status.code(), Some(2));
+}
+
+/// `explain --json` follows its schema, for a policy that runs and for one this
+/// host refuses, and says which schema it follows.
+#[test]
+fn explain_json_follows_its_schema() {
+    let dir = tmp("explain");
+    let d = dir.to_str().unwrap();
+    let s = schema("explain");
+    let ok = tartaros(&["explain", "--json", "--write", d, "--allow-domain", "example.com", "--env", "K=secret-value",
+        "--write-deny", &format!("{d}/locked"), "--max-cpu", "60", "--timeout", "30"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", String::from_utf8_lossy(&ok.stderr));
+    let v = json(&ok);
+    assert_valid(&s, &v);
+    assert_described(&s, &v, "");
+    assert_eq!(v["$schema"], s["$id"]);
+    assert_eq!(v["tool"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["confinement"]["active"], true);
+    assert_eq!(v["network"]["egress"], "allowlist");
+    assert!(!String::from_utf8_lossy(&ok.stdout).contains("secret-value"));
+    assert!(v["enforcement"].as_array().unwrap().iter().any(|e| e["code"] == "filesystem" && e["level"] == "guaranteed"));
+
+    // Refused: no writable root. `active` is false with the reason, exit 1.
+    let no = tartaros(&["explain", "--json"]);
+    assert_eq!(no.status.code(), Some(1));
+    let v = json(&no);
+    assert_valid(&s, &v);
+    assert_eq!(v["confinement"]["active"], false);
+    assert!(v["confinement"]["refused"].is_string());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What `explain` reports as refused is exactly what `run` refuses: a launcher
+/// asks `explain` first and trusts the answer.
+#[test]
+#[cfg(unix)]
+fn explain_and_run_agree_on_a_refusal() {
+    let dir = tmp("agree");
+    let d = dir.to_str().unwrap();
+    // macOS cannot hold a memory cap; Linux cannot hold a single-* write deny.
+    let extra: &[&str] = if cfg!(target_os = "macos") { &["--max-mem", "1000000000"] } else { &["--write-deny", "/tmp/x*"] };
+    let mut e = vec!["explain", "--json", "--write", d];
+    e.extend(extra);
+    let v = json(&tartaros(&e));
+    assert_eq!(v["confinement"]["active"], false, "{v:#}");
+    let mut r = vec!["run", "--write", d];
+    r.extend(extra);
+    r.extend(["--", "/bin/sh", "-c", "touch ran"]);
+    assert_eq!(tartaros(&r).status.code(), Some(125));
+    assert!(!dir.join("ran").exists());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The exit codes of `run` (docs/interface.md § Exit codes).
+#[test]
+#[cfg(unix)]
+fn run_exit_codes_follow_env_and_timeout() {
+    let dir = tmp("exit");
+    let d = dir.to_str().unwrap();
+    let run = |cmd: &[&str]| {
+        let mut a = vec!["run", "--write", d, "--"];
+        a.extend(cmd);
+        tartaros(&a).status.code()
+    };
+    assert_eq!(run(&["/bin/sh", "-c", "exit 7"]), Some(7), "the command's own code");
+    assert_eq!(run(&["/bin/sh", "-c", "kill -TERM $$"]), Some(128 + 15), "128 + the signal");
+    assert_eq!(run(&["/nonexistent/command"]), Some(127));
+    assert_eq!(run(&["tartaros-no-such-command"]), Some(127), "looked up on PATH");
+    let noexec = dir.join("noexec");
+    std::fs::write(&noexec, "#!/bin/sh\n").unwrap();
+    assert_eq!(run(&[noexec.to_str().unwrap()]), Some(126));
+    assert_eq!(tartaros(&["run", "--write", d, "--timeout", "1", "--", "/bin/sleep", "10"]).status.code(), Some(124));
+    assert_eq!(tartaros(&["run", "--no-such-flag", "--", "/bin/true"]).status.code(), Some(125), "a bad command line");
+    assert_eq!(tartaros(&["run", "--write", d]).status.code(), Some(125), "no `--`");
+    // Other subcommands: 0, 1, 2.
+    assert_eq!(tartaros(&["explain", "--no-such-flag"]).status.code(), Some(2));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Every flag `tartaros help` lists is in docs/interface.md, and every flag the
+/// document names exists: a flag cannot appear or go without the document.
+#[test]
+fn every_flag_is_documented_and_every_documented_flag_exists() {
+    let flags = |text: &str| -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        for (i, _) in text.match_indices("--") {
+            let rest = &text[i + 2..];
+            let name: String = rest.chars().take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-').collect();
+            let before = text[..i].chars().last();
+            if name.len() > 1 && !name.ends_with('-') && before.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '-') {
+                out.insert(format!("--{name}"));
+            }
+        }
+        out
+    };
+    let help = String::from_utf8(tartaros(&["help"]).stdout).unwrap();
+    let doc = std::fs::read_to_string(format!("{DOCS}/interface.md")).unwrap();
+    let section = |start: &str, end: &str| -> String {
+        let s = doc.find(start).unwrap_or_else(|| panic!("no section {start}"));
+        let e = doc[s..].find(end).map(|e| s + e).unwrap_or(doc.len());
+        doc[s..e].to_string()
+    };
+    // tartaros's own flags: the first column of the table and the paragraph
+    // after it (the other columns name other tools' flags).
+    let flag_section = section("## Flags", "\n## ");
+    let mut own = String::new();
+    for line in flag_section.lines().filter(|l| l.starts_with("| `--")) {
+        own.push_str(line.split('|').nth(1).unwrap_or(""));
+        own.push('\n');
+    }
+    let rest = flag_section.find("The rest:").expect("the paragraph of the other flags");
+    own.push_str(flag_section[rest..].split("\n\n").next().unwrap());
+    let documented = flags(&own);
+    // Flags of other subcommands, of the help itself, and `systemd --user` in a
+    // description are not run's options.
+    let not_options = ["--help", "--version", "--print", "--dry-run", "--json", "--user"];
+    let listed: BTreeSet<String> = flags(&help).into_iter().filter(|f| !not_options.contains(&f.as_str())).collect();
+    let undocumented: Vec<_> = listed.difference(&documented).collect();
+    let gone: Vec<_> = documented.difference(&listed).filter(|f| !not_options.contains(&f.as_str())).collect();
+    assert!(undocumented.is_empty(), "flags missing from docs/interface.md § Flags: {undocumented:?}");
+    assert!(gone.is_empty(), "docs/interface.md names flags `tartaros help` does not list: {gone:?}");
+}
+
+/// Every field of the settings schema is read by tartaros (a field it does not
+/// read would be refused as unknown), an unknown field is refused, and a file
+/// in the new shape validates.
+#[test]
+fn the_settings_schema_is_what_tartaros_reads() {
+    let dir = tmp("settings");
+    let d = dir.to_str().unwrap();
+    let s = schema("settings");
+    let explain = |settings: &serde_json::Value| -> Output {
+        let f = dir.join("settings.json");
+        std::fs::write(&f, settings.to_string()).unwrap();
+        tartaros(&["explain", "--json", "--settings", f.to_str().unwrap()])
+    };
+    let unknown = |out: &Output| String::from_utf8_lossy(&out.stderr).contains("unknown field");
+    let props = |v: &serde_json::Value| -> Vec<String> { v["properties"].as_object().unwrap().keys().cloned().collect() };
+    // An empty value of each field's type: only the field name is under test.
+    let empty = |def: &serde_json::Value| -> serde_json::Value {
+        match def["type"].as_str().or_else(|| def["type"][0].as_str()) {
+            Some("boolean") => serde_json::json!(false),
+            Some("object") => serde_json::Value::Null,
+            Some("string") => serde_json::json!("x"),
+            _ => serde_json::json!([]),
+        }
+    };
+    let base = || serde_json::json!({ "filesystem": { "allowWrite": [d] } });
+    for top in props(&s) {
+        let def = &s["properties"][&top];
+        if def.get("properties").is_some() {
+            for field in props(def) {
+                let mut f = base();
+                f[&top][&field] = empty(&def["properties"][&field]);
+                let out = explain(&f);
+                assert!(!unknown(&out), "{top}.{field} is in the schema and tartaros does not read it");
+            }
+        } else {
+            let mut f = base();
+            f[&top] = empty(def);
+            assert!(!unknown(&explain(&f)), "{top} is in the schema and tartaros does not read it");
+        }
+    }
+    let t = &s["properties"]["tartaros"]["properties"]["trustHandoff"];
+    for field in props(t) {
+        let f = serde_json::json!({ "filesystem": { "allowWrite": [d] }, "tartaros": { "trustHandoff": { field.clone(): [] } } });
+        assert!(!unknown(&explain(&f)), "tartaros.trustHandoff.{field}");
+    }
+    for bad in [
+        serde_json::json!({ "filesystem": { "allowWrite": [d], "nope": [] } }),
+        serde_json::json!({ "filesystem": { "allowWrite": [d] }, "tartaros": { "nope": 1 } }),
+        serde_json::json!({ "filesystem": { "allowWrite": [d] }, "nope": 1 }),
+    ] {
+        let out = explain(&bad);
+        assert!(!out.status.success() && unknown(&out), "{bad} was not refused");
+    }
+    let new_shape = serde_json::json!({
+        "$schema": s["$id"],
+        "filesystem": { "allowWrite": [d], "denyWrite": [format!("{d}/locked")] },
+        "network": { "allowedDomains": ["example.com"] },
+        "tartaros": { "trustHandoff": { "allow": [".vscode"] }, "requestRules": [{ "host": "example.com", "methods": ["GET"] }] },
+    });
+    assert_valid(&s, &new_shape);
+    let out = explain(&new_shape);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let v = json(&out);
+    assert_eq!(v["trust_handoff"]["allowed"], serde_json::json!([".vscode"]));
+    assert_eq!(v["network"]["request_rules"][0]["host"], "example.com");
+    assert_eq!(v["warnings"], serde_json::json!([]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A field in its old place still works for a release, says so on stderr and
+/// in `warnings`, and means the same as in its new place.
+#[test]
+fn an_old_settings_field_works_with_a_deprecation_notice() {
+    let dir = tmp("deprecated");
+    let d = dir.to_str().unwrap();
+    let f = dir.join("settings.json");
+    let run = |v: serde_json::Value| {
+        std::fs::write(&f, v.to_string()).unwrap();
+        tartaros(&["explain", "--json", "--settings", f.to_str().unwrap()])
+    };
+    let old = run(serde_json::json!({ "filesystem": { "allowWrite": [d], "handoffAllow": [".vscode"] },
+        "network": { "allowedDomains": ["example.com"], "requestRules": [{ "host": "example.com", "methods": ["GET"] }] } }));
+    let new = run(serde_json::json!({ "filesystem": { "allowWrite": [d] }, "network": { "allowedDomains": ["example.com"] },
+        "tartaros": { "trustHandoff": { "allow": [".vscode"] }, "requestRules": [{ "host": "example.com", "methods": ["GET"] }] } }));
+    assert!(String::from_utf8_lossy(&old.stderr).contains("tartaros: deprecated:"));
+    let (old, new) = (json(&old), json(&new));
+    let codes: Vec<_> = old["warnings"].as_array().unwrap().iter().map(|w| w["code"].clone()).collect();
+    assert_eq!(codes.len(), 2, "{old:#}");
+    for k in ["trust_handoff", "network", "filesystem", "confinement"] {
+        assert_eq!(old[k], new[k], "{k}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Each line of the effect log follows the effect schema.
+#[test]
+#[cfg(unix)]
+fn effect_log_lines_follow_their_schema() {
+    if Command::new("curl").arg("--version").output().is_err() {
+        eprintln!("skipped: no curl");
+        return;
+    }
+    let dir = tmp("effect");
+    let log = dir.join("egress.jsonl");
+    let out = Command::new(BIN)
+        .args(["run", "--write"])
+        .arg(&dir)
+        .args(["--allow-domain", "allowed.invalid", "--egress-log"])
+        .arg(&log)
+        .args(["--", "/bin/sh", "-c", "curl -s -o /dev/null --max-time 5 https://refused.invalid/; true"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let s = schema("effect");
+    let text = std::fs::read_to_string(&log).unwrap();
+    assert!(text.lines().count() > 0);
+    for line in text.lines() {
+        let v = serde_json::from_str(line).unwrap();
+        assert_valid(&s, &v);
+        assert_described(&s, &v, "");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
