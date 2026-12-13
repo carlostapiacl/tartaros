@@ -8,16 +8,14 @@ pub(crate) fn cmd_setup(args: &[String]) -> ! {
     match args.first().map(String::as_str) {
         Some("apparmor") => setup_apparmor(&args[1..]),
         _ => {
-            eprintln!("tartaros: usage: tartaros setup apparmor [--print]");
-            crate::exit_usage();
+            crate::usage(format!("tartaros: usage: tartaros setup apparmor [--print]"));
         }
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn setup_apparmor(_args: &[String]) -> ! {
-    eprintln!("tartaros: AppArmor is Linux only; nothing to set up on this system");
-    crate::exit_refused();
+    crate::refuse(format!("tartaros: AppArmor is Linux only; nothing to set up on this system"));
 }
 
 /// First line of the profile `setup apparmor` writes: an existing file without
@@ -95,23 +93,20 @@ fn setup_apparmor(args: &[String]) -> ! {
     use std::os::unix::fs::MetadataExt;
     let print_only = args.iter().any(|a| a == "--print");
     if let Some(a) = args.iter().find(|a| *a != "--print") {
-        eprintln!("tartaros: setup apparmor: unknown option `{a}`");
-        crate::exit_usage();
+        crate::usage(format!("tartaros: setup apparmor: unknown option `{a}`"));
     }
     let bin = std::env::current_exe().and_then(std::fs::canonicalize).unwrap_or_else(|e| {
-        eprintln!("tartaros: cannot tell where this binary is: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: cannot tell where this binary is: {e}"));
     });
     if let Some(why) = apparmor_unsafe_path(&bin, |p| std::fs::metadata(p).map(|m| (m.uid(), m.mode()))) {
-        eprintln!(
+        crate::refuse(format!(
             "tartaros: refusing: {why}. A profile that grants user namespaces to it would lift the \
              host's restriction for whoever can replace it. Install a copy only root can change, \
              and set up that one:\n  sudo install -D -m755 {} {target}\n  \
              sudo {target} setup apparmor",
             bin.display(),
             target = apparmor_install_target(|p| std::fs::metadata(p).map(|m| (m.uid(), m.mode()))).display()
-        );
-        crate::exit_refused();
+        ));
     }
     let profile = apparmor_profile(&bin);
     if print_only {
@@ -120,32 +115,26 @@ fn setup_apparmor(args: &[String]) -> ! {
         exit(0);
     }
     if !std::path::Path::new("/sys/kernel/security/apparmor").exists() {
-        eprintln!("tartaros: AppArmor is not enabled on this host; nothing to set up");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: AppArmor is not enabled on this host; nothing to set up"));
     }
     if unsafe { libc::geteuid() } != 0 {
-        eprintln!("tartaros: setup apparmor writes {APPARMOR_DEST}, which needs root:\n  sudo {} setup apparmor\n(or --print to see the profile)", bin.display());
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: setup apparmor writes {APPARMOR_DEST}, which needs root:\n  sudo {} setup apparmor\n(or --print to see the profile)", bin.display()));
     }
     if let Ok(old) = std::fs::read_to_string(APPARMOR_DEST) {
         if !old.starts_with(APPARMOR_HEADER) {
-            eprintln!("tartaros: {APPARMOR_DEST} exists and was not written by tartaros; leaving it as it is");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: {APPARMOR_DEST} exists and was not written by tartaros; leaving it as it is"));
         }
     }
     if let Err(e) = std::fs::write(APPARMOR_DEST, &profile) {
-        eprintln!("tartaros: writing {APPARMOR_DEST}: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: writing {APPARMOR_DEST}: {e}"));
     }
     match std::process::Command::new("apparmor_parser").args(["-r", APPARMOR_DEST]).status() {
         Ok(s) if s.success() => {}
         Ok(s) => {
-            eprintln!("tartaros: apparmor_parser -r {APPARMOR_DEST} failed ({s}); the file is written but not loaded");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: apparmor_parser -r {APPARMOR_DEST} failed ({s}); the file is written but not loaded"));
         }
         Err(e) => {
-            eprintln!("tartaros: running apparmor_parser: {e}; the file is written but not loaded");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: running apparmor_parser: {e}; the file is written but not loaded"));
         }
     }
     println!(

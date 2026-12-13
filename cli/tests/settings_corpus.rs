@@ -29,9 +29,11 @@ fn explain_settings(tag: &str, json: &str) -> i32 {
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("settings.json");
     std::fs::write(&file, json).unwrap();
+    // The masked credentials the fixtures name are set, as `run` requires.
     let out = Command::new(BIN)
         .args(["explain", "--settings"])
         .arg(&file)
+        .envs(["GH_TOKEN", "T", "MY_ID", "MY_SECRET"].map(|n| (n, "x")))
         .output()
         .expect("run tartaros");
     out.status.code().unwrap_or(-1)

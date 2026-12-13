@@ -30,7 +30,7 @@ where
         eprintln!("tartaros: {}", e.reason);
         return crate::EXIT_NOT_RUN;
     }
-    if let Err(code) = crate::resolve_command(&cmd[0], &policy.env_passthrough) {
+    if let Err(code) = crate::resolve_command(&cmd[0], policy) {
         let what = if code == crate::EXIT_NOT_FOUND { "not found" } else { "cannot be executed" };
         eprintln!("tartaros: {}: command {what}", cmd[0]);
         return code;

@@ -4,7 +4,7 @@
   "title": "tartaros explain --json, version 1",
   "description": "What a tartaros policy grants and what this host enforces, before anything runs. A reader ignores fields it does not know; null means unknown or not applicable, never false. A minor schema_version only adds fields; anything that breaks a reader takes a new major version and a new URI. See docs/interface.md.",
   "type": "object",
-  "required": ["$schema", "schema_version", "tool", "confinement", "enforcement", "warnings", "filesystem", "trust_handoff", "network", "isolation", "environment", "limits"],
+  "required": ["$schema", "schema_version", "tool", "confinement", "enforcement", "warnings", "profile", "role", "filesystem", "trust_handoff", "network", "ssh", "isolation", "strict", "environment", "limits"],
   "properties": {
     "$schema": { "const": "https://carlostapiacl.github.io/tartaros/schema/explain/v1.json" },
     "schema_version": { "type": "string", "pattern": "^1\\.[0-9]+$" },
@@ -20,7 +20,7 @@
     "confinement": {
       "type": "object",
       "description": "The launcher status contract (goose#12805): would `run` confine this command on this host, and how.",
-      "required": ["active", "engine", "covers", "refused", "readonly"],
+      "required": ["active", "engine", "landlock_abi", "covers", "refused", "readonly"],
       "properties": {
         "active": { "type": "boolean", "description": "False exactly when `run` would refuse on this host (exit 125)." },
         "engine": { "type": "string", "examples": ["landlock+seccomp", "seatbelt"] },
@@ -29,7 +29,7 @@
         "refused": { "type": ["string", "null"], "description": "Why `run` would refuse; null when active." },
         "readonly": {
           "type": "array",
-          "description": "Each write deny as given, whether this run holds it, and what holding it costs.",
+          "description": "Each write deny as given (a path, or a pattern the backend holds), whether this run holds it, and what holding it costs.",
           "items": {
             "type": "object",
             "required": ["path", "held", "note"],
@@ -121,6 +121,7 @@
     },
     "ssh": {
       "type": "object",
+      "required": ["keys", "agent", "known_hosts"],
       "properties": {
         "keys": { "$ref": "#/$defs/paths" },
         "agent": { "type": "boolean" },

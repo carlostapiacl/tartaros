@@ -46,9 +46,24 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ### Fixed
 
-- **`explain` agrees with `run` on what this host refuses.** It checked only what the host
-  lacks, so on macOS a policy with `--max-mem` was reported active and then refused by `run`.
-  It now makes the same backend validation `run` makes first.
+- **`explain` agrees with `run` on what it refuses.** `explain` checked only what the host
+  lacks, so `run` refused policies `explain` reported active: `--max-mem` on macOS, `--net`
+  with `--allow-domain`, a request rule for a domain that is not allowed, a masked credential
+  not set, a missing `--ssh-key` or `SSH_AUTH_SOCK`, a `--log` in a directory that does not
+  exist, the snapshot store inside a writable root, a secret exposed in another process. Both
+  now make the same checks before anything starts (`cli/src/preflight.rs`), and `explain` takes
+  `run`'s snapshot options.
+- **`explain --json` prints its document in every case:** a policy refused while it is read (a
+  settings field it cannot hold, an unknown field) used to leave stdout empty; now `active` is
+  false with the reason in `refused`, and an unknown settings field exits 1 like any refusal.
+- **A command is looked up the way `execvp` will**, on the `PATH` the command gets (`--env PATH`
+  after `--env PATH=…` included) and through its `#!` line, so a script whose interpreter is
+  missing exits 127 instead of the sandbox engine's code. An argument that is not UTF-8 exits
+  125 (it panicked with 101).
+- `explain --json` lists a write-deny pattern macOS holds in `confinement.readonly` and
+  `filesystem.write_denied`, and a read-deny pattern in `filesystem.read_denied`.
+- On Windows, a settings file with `allowUnixSockets` or `allowMachLookup` is refused instead
+  of applied without them.
 
 ## [0.1.0-alpha.35] — 2026-12-13
 

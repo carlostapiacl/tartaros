@@ -15,30 +15,17 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
     // `--json`: the same answer for a program (a launcher reads the handoff set
     // and the egress allow-list from here instead of parsing the text).
     let json = opts.iter().any(|o| o == "--json");
+    if json {
+        crate::explain_json_mode();
+    }
     let opts: Vec<String> = opts.iter().filter(|o| *o != "--json").cloned().collect();
-    let (p, _, profile) = build_policy(&opts, !json); // explain: verbose
-    // The same checks `run` makes before it starts anything: the backend's
-    // validation (a field this backend cannot enforce, such as `--max-mem` on
-    // macOS) and what this host lacks. `confinement.active` is a launcher's
-    // answer to "would `run` refuse?", so it cannot miss either one.
-    #[cfg(target_os = "linux")]
-    let blocked = {
-        use tartaros_core::Backend;
-        tartaros_linux::LandlockBackend.validate(&p).err().map(|e| e.reason).or_else(|| tartaros_linux::host_blocks_run(&p))
-    };
-    #[cfg(target_os = "macos")]
-    let blocked = {
-        use tartaros_core::Backend;
-        tartaros_macos::SeatbeltBackend.validate(&p).err().map(|e| e.reason).or_else(|| tartaros_macos::host_blocks_run(&p))
-    };
-    #[cfg(target_os = "windows")]
-    let blocked = {
-        use tartaros_core::Backend;
-        tartaros_windows::WindowsBackend.validate(&p).err().map(|e| e.reason)
-    };
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let blocked: Option<String> = None;
-    let blocked = crate::ssh::refusal(&p).map(str::to_owned).or(blocked);
+    // `run`'s snapshot options are its options here too.
+    let (opts, snap) = crate::snapshot_flags(&opts);
+    let (p, log, profile) = build_policy(&opts, !json); // explain: verbose
+    // The same checks `run` makes before it starts anything (preflight.rs).
+    let egress_log = crate::log::EGRESS_LOG.get().map(|path| crate::log::LogSpec { path: path.clone(), format: crate::log::LogFormat::Jsonl });
+    let logs: Vec<&crate::log::LogSpec> = log.iter().chain(egress_log.iter()).collect();
+    let blocked = crate::preflight::refusal(&p, &logs, snap.on);
     if json {
         println!("{}", serde_json::to_string_pretty(&explain_json(&p, profile.as_ref(), blocked.as_deref())).unwrap_or_default());
         exit(if blocked.is_some() { 1 } else { 0 });
@@ -56,8 +43,7 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
     // (e.g. no Landlock on Docker Desktop's linuxkit kernel). Same fail-closed
     // contract as `run`, just without spawning anything.
     if let Some(reason) = blocked {
-        eprintln!("\ntartaros: this host cannot enforce this policy: {reason}");
-        crate::exit_refused();
+        crate::refuse(format!("\ntartaros: this host cannot enforce this policy: {reason}"));
     }
     exit(0);
 }
@@ -71,8 +57,7 @@ pub(crate) fn cmd_explain(opts: &[String]) -> ! {
 /// denied.
 pub(crate) fn cmd_why(opts: &[String]) -> ! {
     let usage = || -> ! {
-        eprintln!("tartaros: usage: tartaros why read|write PATH [policy options]");
-        crate::exit_usage();
+        crate::usage(format!("tartaros: usage: tartaros why read|write PATH [policy options]"));
     };
     let write = match opts.first().map(String::as_str) {
         Some("read") => false,
@@ -109,6 +94,14 @@ pub(crate) fn cmd_why(opts: &[String]) -> ! {
 /// The JSON Schema `explain --json` follows, and its version. A minor version
 /// only adds; a change that breaks a reader takes a new major and a new URI, after
 /// a release that warns (docs/interface.md § Versions).
+/// `explain --json` for a policy refused while it was read: the document of an
+/// empty policy, with `confinement.active` false and the reason. Printed by the
+/// refusal itself, before it exits.
+pub(crate) fn print_refusal(reason: &str) {
+    let v = explain_json(&Policy::default(), None, Some(reason));
+    println!("{}", serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
 pub(crate) const EXPLAIN_SCHEMA: &str = "https://carlostapiacl.github.io/tartaros/schema/explain/v1.json";
 pub(crate) const EXPLAIN_SCHEMA_VERSION: &str = "1.0";
 
@@ -143,7 +136,12 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
         #[cfg(not(target_os = "linux"))]
         let note: Option<String> = None;
         serde_json::json!({ "path": r.path.display().to_string(), "held": blocked.is_none(), "note": note })
-    }).collect::<Vec<_>>();
+    })
+    // A pattern (macOS holds `*` and `**` patterns in the Seatbelt profile) as given.
+    .chain(p.glob_denies.iter().filter(|g| g.write).map(|g| {
+        serde_json::json!({ "path": g.pattern, "held": blocked.is_none(), "note": null })
+    }))
+    .collect::<Vec<_>>();
     // Where the command's traffic may go: nowhere, only through the egress broker
     // to the allowed domains, or anywhere.
     let egress = match p.network {
@@ -179,8 +177,10 @@ fn explain_json(p: &Policy, profile: Option<&Profile>, blocked: Option<&str>) ->
         "role": p.role,
         "filesystem": {
             "writable_roots": paths(&p.writable_roots),
-            "write_denied": p.fs_rules.iter().filter(|r| r.access == Access::Deny).map(|r| r.path.display().to_string()).collect::<Vec<_>>(),
-            "read_denied": paths(&p.read_denies),
+            "write_denied": p.fs_rules.iter().filter(|r| r.access == Access::Deny).map(|r| r.path.display().to_string())
+                .chain(p.glob_denies.iter().filter(|g| g.write).map(|g| g.pattern.clone())).collect::<Vec<_>>(),
+            "read_denied": paths(&p.read_denies).into_iter()
+                .chain(p.glob_denies.iter().filter(|g| g.read).map(|g| g.pattern.clone())).collect::<Vec<_>>(),
             "read_allowed": paths(&p.read_allows),
             "private_tmp": p.private_tmp,
         },

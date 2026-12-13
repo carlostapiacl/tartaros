@@ -50,29 +50,23 @@ fn setup_masked_credentials(p: &mut Policy) -> Option<MaskedSetup> {
     let mut creds = Vec::new();
     for (name, hosts) in &spec.creds {
         let Some(real) = secret_var(name) else {
-            eprintln!("tartaros: --settings: masked credential {name} is not set in the launcher's environment; refusing to run.");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: --settings: masked credential {name} is not set in the launcher's environment; refusing to run."));
         };
         creds.push(tartaros_broker::mask::MaskedCredential::new(name.clone(), real, hosts.clone()).unwrap_or_else(|e| {
-            eprintln!("tartaros: masked credential {name}: {e}");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: masked credential {name}: {e}"));
         }));
     }
     let masks = tartaros_broker::mask::Masks::new(creds).with_aws_pairs(spec.aws.clone()).unwrap_or_else(|e| {
-        eprintln!("tartaros: masked credentials: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: masked credentials: {e}"));
     });
     let ca = tartaros_broker::mitm::MitmCa::new().unwrap_or_else(|e| {
-        eprintln!("tartaros: masked credentials: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: masked credentials: {e}"));
     });
     let dir = create_private_tmp().unwrap_or_else(|e| {
-        eprintln!("tartaros: masked credentials: cannot create the CA directory: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: masked credentials: cannot create the CA directory: {e}"));
     });
     let bundle = ca.write_trust_files(&dir).unwrap_or_else(|e| {
-        eprintln!("tartaros: masked credentials: cannot write the trust bundle: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: masked credentials: cannot write the trust bundle: {e}"));
     });
     if !spec.extra_ca.is_empty() {
         let mut text = std::fs::read_to_string(&bundle).unwrap_or_default();
@@ -119,12 +113,10 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
     }
     // `--net` opens all egress, which would make the domain scope meaningless.
     if p.network == Some(Network::Allowed) {
-        eprintln!("tartaros: --allow-domain scopes egress; it contradicts --net (allow all). Pick one.");
-        crate::exit_usage();
+        crate::usage(format!("tartaros: --allow-domain scopes egress; it contradicts --net (allow all). Pick one."));
     }
     if p.isolate_network {
-        eprintln!("tartaros: --allow-domain runs the broker and bridges it into the agent's network namespace; it contradicts --isolate-net (no egress at all). Drop one.");
-        crate::exit_usage();
+        crate::usage(format!("tartaros: --allow-domain runs the broker and bridges it into the agent's network namespace; it contradicts --isolate-net (no egress at all). Drop one."));
     }
     let permissions: Vec<_> = crate::egress::permissions(&p.allow_domains).collect();
     let hosts: Vec<_> = permissions.iter().map(|(host, port)| crate::egress::authority(host, *port)).collect();
@@ -166,14 +158,12 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
         let b = match &masked {
             None => b,
             Some((masks, ca, exclude)) => b.with_masks(masks.clone(), ca.clone(), exclude.clone()).unwrap_or_else(|e| {
-                eprintln!("tartaros: masked credentials: cannot set up the upstream TLS: {e}");
-                crate::exit_refused();
+                crate::refuse(format!("tartaros: masked credentials: cannot set up the upstream TLS: {e}"));
             }),
         };
         match (&rules, &masked) {
             (Some(r), Some((_, ca, _))) => b.with_request_rules(r.clone(), ca.clone()).unwrap_or_else(|e| {
-                eprintln!("tartaros: request rules: cannot set up the upstream TLS: {e}");
-                crate::exit_refused();
+                crate::refuse(format!("tartaros: request rules: cannot set up the upstream TLS: {e}"));
             }),
             _ => b,
         }
@@ -285,8 +275,7 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
             }
             Err(reason) => {
                 if egress_strict() {
-                    eprintln!("tartaros: strict mode: could not build the scoped egress namespace ({reason}); {NET01_STRICT}");
-                    crate::exit_refused();
+                    crate::refuse(format!("tartaros: strict mode: could not build the scoped egress namespace ({reason}); {NET01_STRICT}"));
                 }
                 eprintln!("tartaros: warning: could not build the scoped egress namespace ({reason}); falling back to the loopback broker. {}", NET01_FALLBACK);
             }
@@ -302,13 +291,11 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
     #[cfg(target_os = "windows")]
     {
         let Some(port) = tartaros_windows::configured_broker_port() else {
-            eprintln!("tartaros: --allow-domain needs a broker channel; run setup/sandbox-user.ps1 install -BrokerPort <port> once (elevated).");
-            crate::exit_usage();
+            crate::usage(format!("tartaros: --allow-domain needs a broker channel; run setup/sandbox-user.ps1 install -BrokerPort <port> once (elevated)."));
         };
         let broker = make_broker();
         let listener = broker.bind_addr("127.0.0.1", port).map(|(l, _)| l).unwrap_or_else(|e| {
-            eprintln!("tartaros: cannot start egress broker on 127.0.0.1:{port}: {e}");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: cannot start egress broker on 127.0.0.1:{port}: {e}"));
         });
         set_proxy(p, "127.0.0.1", port, false); // route everything (incl. loopback) via the broker
         eprintln!("tartaros: egress broker on 127.0.0.1:{port} — allowed: {} ({})", hosts.join(", "), tunnel_note(masked.is_some()));
@@ -326,13 +313,11 @@ pub(crate) fn start_egress_broker(p: &mut Policy, log: Option<&LogSpec>) -> Egre
     // aborts the run: on Linux the loopback broker leaves the NET-01 gap open.
     #[cfg(target_os = "linux")]
     if egress_strict() {
-        eprintln!("tartaros: strict mode: --allow-domain needs the agent in its own network namespace, which this host does not allow (no root with CAP_SYS_ADMIN, and no user namespaces); {NET01_STRICT}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: strict mode: --allow-domain needs the agent in its own network namespace, which this host does not allow (no root with CAP_SYS_ADMIN, and no user namespaces); {NET01_STRICT}"));
     }
     let broker = make_broker();
     let (listener, port) = broker.bind(0).unwrap_or_else(|e| {
-        eprintln!("tartaros: cannot start egress broker: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: cannot start egress broker: {e}"));
     });
     p.local_ports.push(port);
     set_proxy(p, "127.0.0.1", port, true); // loopback broker: direct loopback ok
@@ -355,22 +340,19 @@ pub(crate) fn start_credential_broker(p: &mut Policy) {
     let Some(cfg) = BROKER.get().cloned() else { return };
     let env = |name: &str, what: &str| -> String {
         secret_var(name).unwrap_or_else(|| {
-            eprintln!("tartaros: [broker] {what} names ${name}, which is not set in the launcher's environment");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: [broker] {what} names ${name}, which is not set in the launcher's environment"));
         })
     };
     let token = match &cfg.token_env {
         Some(name) => env(name, "token_env"),
         None => random_token().unwrap_or_else(|e| {
-            eprintln!("tartaros: [broker] cannot make a random token ({e}); set token_env");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: [broker] cannot make a random token ({e}); set token_env"));
         }),
     };
     let mut caps = Vec::new();
     for c in &cfg.capability {
         if !c.prefix.starts_with('/') || c.prefix.len() < 2 || c.prefix.ends_with('/') {
-            eprintln!("tartaros: [broker] capability prefix {:?} must look like /name", c.prefix);
-            crate::exit_usage();
+            crate::usage(format!("tartaros: [broker] capability prefix {:?} must look like /name", c.prefix));
         }
         let methods = if c.methods.is_empty() { vec!["GET".into()] } else { c.methods.iter().map(|m| m.to_uppercase()).collect() };
         let injections = c
@@ -397,8 +379,7 @@ pub(crate) fn start_credential_broker(p: &mut Policy) {
         broker = broker.without_forwarding();
     }
     let (listener, port) = broker.bind(cfg.port).unwrap_or_else(|e| {
-        eprintln!("tartaros: cannot start the credential broker on 127.0.0.1:{}: {e}", cfg.port);
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: cannot start the credential broker on 127.0.0.1:{}: {e}", cfg.port));
     });
     if !p.local_ports.contains(&port) {
         p.local_ports.push(port);

@@ -64,6 +64,7 @@ mod ssh;
 mod explain;
 mod log;
 mod policy_file;
+mod preflight;
 mod run;
 mod secrets;
 mod settings;
@@ -95,7 +96,9 @@ use std::time::Duration;
 /// executed, 127 the command was not found. Every other subcommand exits 0, 1 (the
 /// answer is no, or it failed) or 2 (bad command line).
 pub(crate) const EXIT_NOT_RUN: i32 = 125;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const EXIT_CANNOT_EXECUTE: i32 = 126;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) const EXIT_NOT_FOUND: i32 = 127;
 
 /// Set by `run` before it reads its options: a refusal or a bad option then
@@ -119,40 +122,94 @@ pub(crate) fn warnings() -> Vec<(&'static str, String)> {
     WARNINGS.lock().unwrap().clone()
 }
 
+/// The last reason given to [`refuse`] or [`usage`], for `explain --json`.
+static REASON: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Set by `explain --json`: a refusal while the policy is read still prints the
+/// document, with `confinement.active` false and the reason in `refused`, so a
+/// launcher always gets JSON on stdout.
+static EXPLAIN_JSON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn explain_json_mode() {
+    EXPLAIN_JSON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn leave(code: i32) -> ! {
+    if EXPLAIN_JSON.load(std::sync::atomic::Ordering::Relaxed) {
+        let reason = REASON.lock().unwrap().clone().unwrap_or_else(|| "refused while reading the policy (see stderr)".into());
+        explain::print_refusal(&reason);
+    }
+    exit(code)
+}
+
 /// A bad command line: 125 under `run`, 2 elsewhere.
 pub(crate) fn exit_usage() -> ! {
-    exit(if in_run() { EXIT_NOT_RUN } else { 2 })
+    leave(if in_run() { EXIT_NOT_RUN } else { 2 })
 }
 
 /// A refused policy or a failure to do what was asked: 125 under `run`, 1 elsewhere.
 pub(crate) fn exit_refused() -> ! {
-    exit(if in_run() { EXIT_NOT_RUN } else { 1 })
+    leave(if in_run() { EXIT_NOT_RUN } else { 1 })
+}
+
+/// Say why, then [`exit_refused`].
+pub(crate) fn refuse(message: String) -> ! {
+    eprintln!("{message}");
+    *REASON.lock().unwrap() = Some(message.trim_start_matches("tartaros: ").to_string());
+    exit_refused()
+}
+
+/// Say why, then [`exit_usage`].
+pub(crate) fn usage(message: String) -> ! {
+    eprintln!("{message}");
+    *REASON.lock().unwrap() = Some(message.trim_start_matches("tartaros: ").to_string());
+    exit_usage()
 }
 
 /// Find the command the way execvp(3) will, before anything starts, so a missing
 /// or non-executable command exits 127 or 126 and is not reported as the
 /// command's own code (macOS's sandbox-exec exits 71 when its execvp fails).
-/// `PATH` is the one the command gets: an `--env PATH=…` value, else the
-/// launcher's. Not a guarantee: the policy can still deny reading the binary,
-/// which fails inside the sandbox.
+/// `PATH` is the one the command gets (`Policy::child_env`). A script whose `#!`
+/// interpreter is missing is not found (127), as execve reports it. Not a
+/// guarantee: what the policy hides from the command is not seen from here.
 #[cfg(unix)]
-fn resolve_command(cmd0: &str, env: &[String]) -> Result<(), i32> {
+fn resolve_command(cmd0: &str, policy: &Policy) -> Result<(), i32> {
+    use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
-    let check = |p: &std::path::Path| -> Option<Result<(), i32>> {
-        let md = std::fs::metadata(p).ok()?;
-        Some(if md.is_file() && md.permissions().mode() & 0o111 != 0 { Ok(()) } else { Err(EXIT_CANNOT_EXECUTE) })
-    };
-    if cmd0.contains('/') {
-        return check(std::path::Path::new(cmd0)).unwrap_or(Err(EXIT_NOT_FOUND));
+    if cmd0.is_empty() {
+        return Err(EXIT_NOT_FOUND);
     }
-    let path = env.iter().rev().find_map(|e| e.strip_prefix("PATH=").map(str::to_string))
-        .or_else(|| std::env::var("PATH").ok())
+    // `None`: not there; `Some(Err(126))`: there and not executable.
+    fn check(p: &std::path::Path, depth: u8) -> Option<Result<(), i32>> {
+        let md = match std::fs::metadata(p) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Some(Err(EXIT_CANNOT_EXECUTE)),
+            Err(_) => return None,
+        };
+        if !md.is_file() || md.permissions().mode() & 0o111 == 0 {
+            return Some(Err(EXIT_CANNOT_EXECUTE));
+        }
+        let mut head = [0u8; 256];
+        let n = std::fs::File::open(p).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
+        if depth < 4 && head[..n].starts_with(b"#!") {
+            let line = head[2..n].split(|b| *b == b'\n').next().unwrap_or(&[]);
+            let interp = std::str::from_utf8(line).unwrap_or("").split_whitespace().next().unwrap_or("");
+            if interp.starts_with('/') {
+                return Some(check(std::path::Path::new(interp), depth + 1).unwrap_or(Err(EXIT_NOT_FOUND)));
+            }
+        }
+        Some(Ok(()))
+    }
+    if cmd0.contains('/') {
+        return check(std::path::Path::new(cmd0), 0).unwrap_or(Err(EXIT_NOT_FOUND));
+    }
+    let path = policy.child_env().unwrap_or_default().into_iter().find(|(k, _)| k == "PATH").map(|(_, v)| v)
         .unwrap_or_else(|| "/usr/bin:/bin".into());
     // execvp tries every entry and reports EACCES only when no entry works.
     let mut found = Err(EXIT_NOT_FOUND);
     for dir in path.split(':') {
         let dir = if dir.is_empty() { "." } else { dir };
-        match check(&std::path::Path::new(dir).join(cmd0)) {
+        match check(&std::path::Path::new(dir).join(cmd0), 0) {
             Some(Ok(())) => return Ok(()),
             Some(Err(c)) => found = Err(c),
             None => {}
@@ -162,16 +219,21 @@ fn resolve_command(cmd0: &str, env: &[String]) -> Result<(), i32> {
 }
 
 fn main() {
+    // `run` decides its exit codes from the first byte it reads (125 for its own
+    // failures), the re-exec that hands it its secrets included.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "run") {
+        IN_RUN.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.into_string()).collect::<Result<_, _>>()
+        .unwrap_or_else(|a| usage(format!("tartaros: an argument is not valid UTF-8: {a:?}")));
     #[cfg(unix)]
     take_secrets_from_pipe();
-    let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(|s| s.as_str()) {
         #[cfg(unix)]
         Some("internal-ssh-guard") => ssh::guard_main(&args[1..]),
         Some("proxy-connect") => {
             if let Err(e) = proxy_connect::run(&args[1..]) {
-                eprintln!("tartaros: proxy-connect: {e}");
-                crate::exit_refused();
+                crate::refuse(format!("tartaros: proxy-connect: {e}"));
             }
         }
         Some("run") => cmd_run(&args[1..]),
@@ -377,24 +439,22 @@ fn cmd_run(rest: &[String]) -> ! {
     let (opts, cmd): (&[String], Vec<String>) = match split {
         Some(i) => (&rest[..i], rest[i + 1..].to_vec()),
         None => {
-            eprintln!("error: missing `--` before the command");
-            crate::exit_usage();
+            crate::usage(format!("error: missing `--` before the command"));
         }
     };
     if cmd.is_empty() {
-        eprintln!("error: no command after `--`");
-        crate::exit_usage();
+        crate::usage(format!("error: no command after `--`"));
     }
     let (opts, snap_spec) = snapshot_flags(opts);
     let (mut p, log, profile) = build_policy(&opts, false); // run: quiet
     // Secrets out of tartaros's exec environment before anything can read it.
     #[cfg(unix)]
     reexec_without_secrets();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    refuse_exposed_secrets(&p);
-    if let Some(reason) = ssh::refusal(&p) {
-        eprintln!("tartaros: SSH: {reason}");
-        crate::exit_refused();
+    // Everything `run` refuses before it starts, the same checks `explain` makes.
+    let egress_log = EGRESS_LOG.get().map(|path| LogSpec { path: path.clone(), format: LogFormat::Jsonl });
+    let logs: Vec<&LogSpec> = log.iter().chain(egress_log.iter()).collect();
+    if let Some(reason) = preflight::refusal(&p, &logs, snap_spec.on) {
+        refuse(format!("tartaros: {reason}"));
     }
     if p.writable_roots.is_empty() {
         eprintln!("warning: no --write roots; the command cannot write anywhere");
@@ -420,8 +480,7 @@ fn cmd_run(rest: &[String]) -> ! {
     // Refuse an --allow-handoff name that is not in the set before saying it is
     // open: the backends refuse it too, but only after this line was printed.
     if let Err(reason) = p.check_handoff_allow() {
-        eprintln!("tartaros: {reason}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: {reason}"));
     }
     for n in &p.handoff_allow {
         eprintln!("tartaros: trust-handoff name {n} not protected anywhere in this run (--allow-handoff)");
@@ -500,8 +559,7 @@ fn setup_private_tmp(p: &mut Policy) -> Option<std::path::PathBuf> {
     let dir = match create_private_tmp() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("tartaros: cannot create private tmp dir: {e}");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: cannot create private tmp dir: {e}"));
         }
     };
     // The child (and any tool that reads os.tmpdir()/TMPDIR) publishes here.
@@ -667,19 +725,16 @@ fn snapshot_flags(opts: &[String]) -> (Vec<String>, snapshot::Spec) {
             "--snapshot" => spec.on = true,
             "--snapshot-exclude" | "--snapshot-max-bytes" => {
                 let Some(v) = it.next() else {
-                    eprintln!("tartaros: {o} needs a value");
-                    crate::exit_usage();
+                    crate::usage(format!("tartaros: {o} needs a value"));
                 };
                 if o == "--snapshot-exclude" {
                     if v.is_empty() || v.contains('/') || v == "." || v == ".." {
-                        eprintln!("tartaros: --snapshot-exclude takes a directory name, not a path");
-                        crate::exit_usage();
+                        crate::usage(format!("tartaros: --snapshot-exclude takes a directory name, not a path"));
                     }
                     spec.exclude.push(v.clone());
                 } else {
                     spec.max_bytes = v.parse().unwrap_or_else(|_| {
-                        eprintln!("tartaros: --snapshot-max-bytes takes a number of bytes");
-                        crate::exit_usage();
+                        crate::usage(format!("tartaros: --snapshot-max-bytes takes a number of bytes"));
                     });
                 }
             }
@@ -687,8 +742,7 @@ fn snapshot_flags(opts: &[String]) -> (Vec<String>, snapshot::Spec) {
         }
     }
     if !spec.on && (!spec.exclude.is_empty() || spec.max_bytes != snapshot::DEFAULT_MAX_BYTES) {
-        eprintln!("tartaros: --snapshot-exclude and --snapshot-max-bytes go with --snapshot");
-        crate::exit_usage();
+        crate::usage(format!("tartaros: --snapshot-exclude and --snapshot-max-bytes go with --snapshot"));
     }
     (rest, spec)
 }
@@ -699,18 +753,16 @@ fn take_run_snapshot(p: &mut Policy, spec: &snapshot::Spec) -> snapshot::Manifes
     use tartaros_core::resolve_best_effort;
     let store = snapshot::store();
     if let Err(e) = std::fs::create_dir_all(&store) {
-        eprintln!("tartaros: snapshot store {}: {e}; refusing to run", store.display());
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: snapshot store {}: {e}; refusing to run", store.display()));
     }
     let store = resolve_best_effort(&store);
     let roots: Vec<PathBuf> = p.writable_roots.iter().map(|r| resolve_best_effort(r)).collect();
     if let Some(r) = roots.iter().find(|r| store.starts_with(r)) {
-        eprintln!(
+        crate::refuse(format!(
             "tartaros: the snapshot store {} lies inside the writable root {}: the agent could alter it. Set TARTAROS_STATE_DIR elsewhere; refusing to run",
             store.display(),
             r.display()
-        );
-        crate::exit_refused();
+        ));
     }
     let skipped: Vec<PathBuf> = p.read_denies.iter().map(|d| resolve_best_effort(d)).collect();
     match snapshot::take(&roots, &spec.exclude, &skipped, spec.max_bytes) {
@@ -721,8 +773,7 @@ fn take_run_snapshot(p: &mut Policy, spec: &snapshot::Spec) -> snapshot::Manifes
             m
         }
         Err(e) => {
-            eprintln!("tartaros: {e}; refusing to run");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: {e}; refusing to run"));
         }
     }
 }
@@ -738,12 +789,10 @@ fn cmd_snapshot(args: &[String]) -> ! {
         }
         (Some("diff"), Some(id)) => {
             let m = snapshot::load(id).unwrap_or_else(|e| {
-                eprintln!("tartaros: {e}");
-                crate::exit_refused();
+                crate::refuse(format!("tartaros: {e}"));
             });
             let d = snapshot::diff(&m).unwrap_or_else(|e| {
-                eprintln!("tartaros: {e}");
-                crate::exit_refused();
+                crate::refuse(format!("tartaros: {e}"));
             });
             for (tag, v) in [("added", &d.added), ("changed", &d.changed), ("removed", &d.removed)] {
                 for p in v {
@@ -753,8 +802,7 @@ fn cmd_snapshot(args: &[String]) -> ! {
             exit(0);
         }
         _ => {
-            eprintln!("tartaros: usage: tartaros snapshot list | tartaros snapshot diff ID");
-            crate::exit_usage();
+            crate::usage(format!("tartaros: usage: tartaros snapshot list | tartaros snapshot diff ID"));
         }
     }
 }
@@ -763,12 +811,10 @@ fn cmd_rollback(args: &[String]) -> ! {
     let dry = args.iter().any(|a| a == "--dry-run");
     let ids: Vec<&String> = args.iter().filter(|a| *a != "--dry-run").collect();
     let [id] = ids.as_slice() else {
-        eprintln!("tartaros: usage: tartaros rollback ID [--dry-run]");
-        crate::exit_usage();
+        crate::usage(format!("tartaros: usage: tartaros rollback ID [--dry-run]"));
     };
     let m = snapshot::load(id).unwrap_or_else(|e| {
-        eprintln!("tartaros: {e}");
-        crate::exit_refused();
+        crate::refuse(format!("tartaros: {e}"));
     });
     match snapshot::rollback(&m, dry) {
         Ok((before, d, failed)) => {
@@ -786,8 +832,7 @@ fn cmd_rollback(args: &[String]) -> ! {
             exit(if failed.is_empty() { 0 } else { 1 });
         }
         Err(e) => {
-            eprintln!("tartaros: {e}");
-            crate::exit_refused();
+            crate::refuse(format!("tartaros: {e}"));
         }
     }
 }
@@ -796,8 +841,7 @@ fn cmd_rollback(args: &[String]) -> ! {
 /// back to 0, which would turn `--timeout 10m` into "no timeout" (a fail-open).
 fn parse_num_or_exit<T: std::str::FromStr>(v: &str, flag: &str) -> T {
     v.parse().unwrap_or_else(|_| {
-        eprintln!("error: {flag} expects a number, got '{v}'");
-        crate::exit_usage();
+        crate::usage(format!("error: {flag} expects a number, got '{v}'"));
     })
 }
 
@@ -845,9 +889,9 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
 
     // First pass: load --config (a policy file), so flags can override it.
     if let Some(i) = opts.iter().position(|a| a == "--config") {
-        let path = opts.get(i + 1).unwrap_or_else(|| { eprintln!("--config needs a path"); crate::exit_usage(); });
-        let text = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read {path}: {e}"); crate::exit_usage(); });
-        let pf: PolicyFile = toml::from_str(&text).unwrap_or_else(|e| { eprintln!("parse {path}: {e}"); crate::exit_usage(); });
+        let path = opts.get(i + 1).unwrap_or_else(|| { crate::usage(format!("--config needs a path")) });
+        let text = std::fs::read_to_string(path).unwrap_or_else(|e| { crate::refuse(format!("tartaros: read {path}: {e}")) });
+        let pf: PolicyFile = toml::from_str(&text).unwrap_or_else(|e| { crate::refuse(format!("tartaros: parse {path}: {e}")) });
         p.role = pf.role;
         // A value with `*` or `?` is a pattern, read as `--settings` reads one
         // (apply_deny); a grant takes only a concrete path.
@@ -897,8 +941,7 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
         p.max_cpu_secs = pf.max_cpu_secs;
         if let Some(name) = &pf.profile {
             profile = Some(Profile::parse(name).unwrap_or_else(|| {
-                eprintln!("unknown profile in config: {name} (local-agent|hostile-code|multi-tenant)");
-                crate::exit_usage();
+                crate::usage(format!("unknown profile in config: {name} (local-agent|hostile-code|multi-tenant)"));
             }));
         }
     }
@@ -912,16 +955,15 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     // working on non-root Linux, with the warning, as before.
     let strict_asked = p.strict || opts.iter().any(|a| a == "--strict");
     if let Some(i) = opts.iter().position(|a| a == "--settings") {
-        let path = opts.get(i + 1).unwrap_or_else(|| { eprintln!("--settings needs a path"); crate::exit_usage(); });
+        let path = opts.get(i + 1).unwrap_or_else(|| { crate::usage(format!("--settings needs a path")) });
         apply_settings_file(&mut p, path, verbose);
     }
 
     // --profile on the command line overrides a config profile.
     if let Some(i) = opts.iter().position(|a| a == "--profile") {
-        let name = opts.get(i + 1).unwrap_or_else(|| { eprintln!("--profile needs a name"); crate::exit_usage(); });
+        let name = opts.get(i + 1).unwrap_or_else(|| { crate::usage(format!("--profile needs a name")) });
         profile = Some(Profile::parse(name).unwrap_or_else(|| {
-            eprintln!("unknown profile: {name} (local-agent|hostile-code|multi-tenant)");
-            crate::exit_usage();
+            crate::usage(format!("unknown profile: {name} (local-agent|hostile-code|multi-tenant)"));
         }));
     }
     // Apply the profile baseline BEFORE flags, so explicit flags can still extend
@@ -948,7 +990,7 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     let mut log_format: Option<LogFormat> = None;
     let mut it = opts.iter();
     while let Some(o) = it.next() {
-        let mut val = || it.next().cloned().unwrap_or_else(|| { eprintln!("error: {o} needs a value"); crate::exit_usage(); });
+        let mut val = || it.next().cloned().unwrap_or_else(|| { crate::usage(format!("error: {o} needs a value")) });
         match o.as_str() {
             "--config" => { let _ = val(); } // handled in the first pass
             "--settings" => { let _ = val(); } // handled above
@@ -958,10 +1000,10 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
             "--read-deny" => deny_path(&mut p, &val(), false, "--read-deny", verbose),
             "--read-allow" => p.read_allows.push(allow_path("--read-allow", &val())),
             "--write-deny" => deny_path(&mut p, &val(), true, "--write-deny", verbose),
-            "--port" => p.local_ports.push(val().parse().unwrap_or_else(|_| { eprintln!("bad --port"); crate::exit_usage(); })),
+            "--port" => p.local_ports.push(val().parse().unwrap_or_else(|_| { crate::usage(format!("bad --port")) })),
             "--listen" => match val().as_str() {
                 "any" => p.listen_any = true,
-                v => p.listen_ports.push(v.parse().unwrap_or_else(|_| { eprintln!("bad --listen (a port, or `any`)"); crate::exit_usage(); })),
+                v => p.listen_ports.push(v.parse().unwrap_or_else(|_| { crate::usage(format!("bad --listen (a port, or `any`)")) })),
             },
             "--allow-domain" => p.allow_domains.push(val()),
             "--ssh-key" => p.ssh_keys.push(PathBuf::from(expand_path(&val()))),
@@ -998,9 +1040,9 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
             "--log-format" => log_format = Some(match val().as_str() {
                 "jsonl" => LogFormat::Jsonl,
                 "otlp" => LogFormat::Otlp,
-                other => { eprintln!("error: --log-format is jsonl or otlp, not {other:?}"); crate::exit_usage(); }
+                other => { crate::usage(format!("error: --log-format is jsonl or otlp, not {other:?}")) }
             }),
-            other => { eprintln!("unknown option: {other}"); crate::exit_usage(); }
+            other => { crate::usage(format!("unknown option: {other}")) }
         }
     }
     // A --read-allow naming a profile default (or a directory above it) drops
@@ -1013,8 +1055,7 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     }
     for entry in &p.allow_domains {
         if let Err(e) = egress::parse_destination(entry) {
-            eprintln!("tartaros: {e}");
-            crate::exit_usage();
+            crate::usage(format!("tartaros: {e}"));
         }
     }
     // Any-depth denies, now that every writable root is known (a backend that
@@ -1022,8 +1063,7 @@ fn build_policy(opts: &[String], verbose: bool) -> (Policy, Option<LogSpec>, Opt
     let any_depth = p.any_depth_rules();
     p.fs_rules.extend(any_depth);
     if log_format.is_some() && log.is_none() {
-        eprintln!("error: --log-format needs --log FILE");
-        crate::exit_usage();
+        crate::usage(format!("error: --log-format needs --log FILE"));
     }
     let log = log.map(|path| LogSpec { path, format: log_format.unwrap_or(LogFormat::Jsonl) });
     (p, log, profile)

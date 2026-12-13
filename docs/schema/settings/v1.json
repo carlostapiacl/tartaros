@@ -26,8 +26,8 @@
       "properties": {
         "allowedDomains": { "$ref": "#/$defs/strings", "description": "Egress allowlist; `*.example.com` for subdomains, `localhost:N` for a loopback port." },
         "deniedDomains": { "$ref": "#/$defs/strings", "description": "Refused unless empty: tartaros denies by default." },
-        "allowUnixSockets": { "$ref": "#/$defs/paths" },
-        "allowLocalBinding": { "type": "boolean" },
+        "allowUnixSockets": { "$ref": "#/$defs/paths", "description": "macOS: socket paths. Linux: only [] (no AF_UNIX)." },
+        "allowLocalBinding": { "const": false, "description": "Only false: grant a port with --listen." },
         "allowMachLookup": { "$ref": "#/$defs/strings", "description": "macOS." },
         "allowMachRegister": { "$ref": "#/$defs/strings", "description": "macOS." },
         "tlsTerminate": { "type": ["object", "null"], "description": "As in sandbox-runtime: the TLS termination masked credentials need." },
@@ -46,7 +46,7 @@
           "properties": {
             "allow": { "$ref": "#/$defs/strings", "description": "Trust-handoff names not protected in this run (--allow-handoff)." },
             "exempt": { "$ref": "#/$defs/paths", "description": "Directories where the trust-handoff set is not protected (--handoff-exempt)." },
-            "scratch": { "$ref": "#/$defs/paths", "description": "Writable roots thrown away after the run, where the set is not protected (--handoff-scratch). Each must also be in filesystem.allowWrite." }
+            "scratch": { "$ref": "#/$defs/paths", "description": "Writable roots the launcher throws away after the run, where the set is not protected (--handoff-scratch); tartaros does not delete them. Each must also be in filesystem.allowWrite." }
           }
         },
         "requestRules": { "$ref": "#/$defs/requestRules" }
@@ -58,7 +58,7 @@
     "paths": { "type": "array", "items": { "type": "string" } },
     "requestRules": {
       "type": "array",
-      "description": "Per-host HTTP rules (--allow-request): methods (`*` for any) and path prefixes.",
+      "description": "Per-host HTTP rules (--allow-request): upper-case methods (none for any) and path prefixes starting with /.",
       "items": {
         "type": "object",
         "additionalProperties": false,

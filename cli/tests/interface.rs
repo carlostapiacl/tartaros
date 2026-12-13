@@ -92,6 +92,12 @@ fn explain_json_follows_its_schema() {
     assert_eq!(v["network"]["egress"], "allowlist");
     assert!(!String::from_utf8_lossy(&ok.stdout).contains("secret-value"));
     assert!(v["enforcement"].as_array().unwrap().iter().any(|e| e["code"] == "filesystem" && e["level"] == "guaranteed"));
+    // A write-deny pattern macOS holds is listed as given.
+    if cfg!(target_os = "macos") {
+        let pat = format!("{d}/*.lock");
+        let v = json(&tartaros(&["explain", "--json", "--write", d, "--write-deny", &pat]));
+        assert!(v["confinement"]["readonly"].as_array().unwrap().iter().any(|r| r["path"].as_str().is_some_and(|x| x.ends_with("/*.lock"))), "{v:#}");
+    }
 
     // Refused: no writable root. `active` is false with the reason, exit 1.
     let no = tartaros(&["explain", "--json"]);
@@ -103,24 +109,62 @@ fn explain_json_follows_its_schema() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// What `explain` reports as refused is exactly what `run` refuses: a launcher
-/// asks `explain` first and trusts the answer.
+/// What `explain` reports as refused is what `run` refuses: a launcher asks
+/// `explain --json` first and trusts the answer. Every case gets the JSON
+/// document (valid against the schema, `active` false, a reason) and exit 1,
+/// and `run` exits 125 without running anything.
 #[test]
 #[cfg(unix)]
 fn explain_and_run_agree_on_a_refusal() {
     let dir = tmp("agree");
-    let d = dir.to_str().unwrap();
+    let d = dir.to_str().unwrap().to_string();
+    let s = schema("explain");
+    let file = |name: &str, v: serde_json::Value| -> String {
+        let f = dir.join(name);
+        std::fs::write(&f, v.to_string()).unwrap();
+        f.to_str().unwrap().to_string()
+    };
+    let denied = file("denied.json", serde_json::json!({ "filesystem": { "allowWrite": [&d] }, "network": { "deniedDomains": ["evil.com"] } }));
+    let unknown = file("unknown.json", serde_json::json!({ "filesystem": { "allowWrite": [&d] }, "tartaros": { "nope": 1 } }));
+    let mut cases: Vec<Vec<String>> = vec![
+        vec!["--settings".into(), denied],
+        vec!["--settings".into(), unknown],
+        vec!["--write".into(), d.clone(), "--net".into(), "--allow-domain".into(), "example.com".into()],
+        vec!["--write".into(), d.clone(), "--allow-domain".into(), "example.com".into(), "--allow-request".into(), "GET example.org".into()],
+        vec!["--write".into(), d.clone(), "--ssh-key".into(), "/nonexistent/key".into()],
+        vec!["--write".into(), d.clone(), "--log".into(), "/nonexistent/dir/x.log".into()],
+    ];
     // macOS cannot hold a memory cap; Linux cannot hold a single-* write deny.
-    let extra: &[&str] = if cfg!(target_os = "macos") { &["--max-mem", "1000000000"] } else { &["--write-deny", "/tmp/x*"] };
-    let mut e = vec!["explain", "--json", "--write", d];
-    e.extend(extra);
-    let v = json(&tartaros(&e));
-    assert_eq!(v["confinement"]["active"], false, "{v:#}");
-    let mut r = vec!["run", "--write", d];
-    r.extend(extra);
-    r.extend(["--", "/bin/sh", "-c", "touch ran"]);
-    assert_eq!(tartaros(&r).status.code(), Some(125));
-    assert!(!dir.join("ran").exists());
+    if cfg!(target_os = "macos") {
+        cases.push(vec!["--write".into(), d.clone(), "--max-mem".into(), "1000000000".into()]);
+        cases.push(vec!["--write".into(), d.clone(), "--ssh-agent".into()]);
+    } else {
+        cases.push(vec!["--write".into(), d.clone(), "--write-deny".into(), "/tmp/x*".into()]);
+    }
+    for case in &cases {
+        let mut e: Vec<&str> = vec!["explain", "--json"];
+        e.extend(case.iter().map(String::as_str));
+        let out = Command::new(BIN).args(&e).env_remove("SSH_AUTH_SOCK").output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{case:?}: {}", String::from_utf8_lossy(&out.stderr));
+        let v = json(&out);
+        assert_valid(&s, &v);
+        assert_eq!(v["confinement"]["active"], false, "{case:?}");
+        assert!(v["confinement"]["refused"].as_str().is_some_and(|r| !r.is_empty()), "{case:?}");
+        let mut r: Vec<&str> = vec!["run"];
+        r.extend(case.iter().map(String::as_str));
+        r.extend(["--", "/bin/sh", "-c", "touch ran"]);
+        let out = Command::new(BIN).args(&r).current_dir(&dir).env_remove("SSH_AUTH_SOCK").output().unwrap();
+        assert_eq!(out.status.code(), Some(125), "{case:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(!dir.join("ran").exists(), "{case:?} ran");
+    }
+    // And the other way: what `run` takes, `explain` takes.
+    for case in [vec!["--write", &d, "--snapshot", "--snapshot-exclude", "target"], vec!["--private-tmp"]] {
+        let mut e = vec!["explain", "--json"];
+        e.extend(case.iter().copied());
+        let out = tartaros(&e);
+        assert_eq!(out.status.code(), Some(0), "{case:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(json(&out)["confinement"]["active"], true, "{case:?}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -142,7 +186,21 @@ fn run_exit_codes_follow_env_and_timeout() {
     let noexec = dir.join("noexec");
     std::fs::write(&noexec, "#!/bin/sh\n").unwrap();
     assert_eq!(run(&[noexec.to_str().unwrap()]), Some(126));
+    let badinterp = dir.join("badinterp");
+    std::fs::write(&badinterp, "#!/nonexistent/interpreter\n").unwrap();
+    std::fs::set_permissions(&badinterp, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(run(&[badinterp.to_str().unwrap()]), Some(127), "a #! interpreter that is not there");
+    assert_eq!(run(&[""]), Some(127));
+    // `--env PATH` after `--env PATH=…` gives the command the launcher's PATH back.
+    assert_eq!(tartaros(&["run", "--write", d, "--env", "PATH=/nonexistent", "--env", "PATH", "--", "true"]).status.code(), Some(0));
+    assert_eq!(tartaros(&["run", "--write", d, "--env", "PATH=/nonexistent", "--", "true"]).status.code(), Some(127));
     assert_eq!(tartaros(&["run", "--write", d, "--timeout", "1", "--", "/bin/sleep", "10"]).status.code(), Some(124));
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = std::ffi::OsStr::from_bytes(b"/tmp/\xff");
+        let code = Command::new(BIN).arg("run").arg("--write").arg(bad).args(["--", "true"]).status().unwrap().code();
+        assert_eq!(code, Some(125), "an argument that is not UTF-8");
+    }
     assert_eq!(tartaros(&["run", "--no-such-flag", "--", "/bin/true"]).status.code(), Some(125), "a bad command line");
     assert_eq!(tartaros(&["run", "--write", d]).status.code(), Some(125), "no `--`");
     // Other subcommands: 0, 1, 2.
@@ -208,9 +266,17 @@ fn the_settings_schema_is_what_tartaros_reads() {
         tartaros(&["explain", "--json", "--settings", f.to_str().unwrap()])
     };
     let unknown = |out: &Output| String::from_utf8_lossy(&out.stderr).contains("unknown field");
+    // Taken: the field is read and an empty value of its type asks for nothing.
+    let taken = |out: &Output| out.status.code() == Some(0);
     let props = |v: &serde_json::Value| -> Vec<String> { v["properties"].as_object().unwrap().keys().cloned().collect() };
     // An empty value of each field's type: only the field name is under test.
     let empty = |def: &serde_json::Value| -> serde_json::Value {
+        if let Some(c) = def.get("const") {
+            return c.clone();
+        }
+        if def["type"] == "object" {
+            return serde_json::json!({});
+        }
         match def["type"].as_str().or_else(|| def["type"][0].as_str()) {
             Some("boolean") => serde_json::json!(false),
             Some("object") => serde_json::Value::Null,
@@ -223,21 +289,25 @@ fn the_settings_schema_is_what_tartaros_reads() {
         let def = &s["properties"][&top];
         if def.get("properties").is_some() {
             for field in props(def) {
+                if top == "filesystem" && field == "allowWrite" {
+                    continue; // the base file's own field
+                }
                 let mut f = base();
                 f[&top][&field] = empty(&def["properties"][&field]);
                 let out = explain(&f);
-                assert!(!unknown(&out), "{top}.{field} is in the schema and tartaros does not read it");
+                assert!(taken(&out), "{top}.{field} is in the schema and tartaros does not take it: {}", String::from_utf8_lossy(&out.stderr));
             }
         } else {
             let mut f = base();
             f[&top] = empty(def);
-            assert!(!unknown(&explain(&f)), "{top} is in the schema and tartaros does not read it");
+            let out = explain(&f);
+            assert!(taken(&out), "{top} is in the schema and tartaros does not take it: {}", String::from_utf8_lossy(&out.stderr));
         }
     }
     let t = &s["properties"]["tartaros"]["properties"]["trustHandoff"];
     for field in props(t) {
         let f = serde_json::json!({ "filesystem": { "allowWrite": [d] }, "tartaros": { "trustHandoff": { field.clone(): [] } } });
-        assert!(!unknown(&explain(&f)), "tartaros.trustHandoff.{field}");
+        assert!(taken(&explain(&f)), "tartaros.trustHandoff.{field}");
     }
     for bad in [
         serde_json::json!({ "filesystem": { "allowWrite": [d], "nope": [] } }),
@@ -245,7 +315,8 @@ fn the_settings_schema_is_what_tartaros_reads() {
         serde_json::json!({ "filesystem": { "allowWrite": [d] }, "nope": 1 }),
     ] {
         let out = explain(&bad);
-        assert!(!out.status.success() && unknown(&out), "{bad} was not refused");
+        assert!(out.status.code() == Some(1) && unknown(&out), "{bad} was not refused");
+        assert_eq!(json(&out)["confinement"]["active"], false);
     }
     let new_shape = serde_json::json!({
         "$schema": s["$id"],
@@ -285,6 +356,13 @@ fn an_old_settings_field_works_with_a_deprecation_notice() {
     for k in ["trust_handoff", "network", "filesystem", "confinement"] {
         assert_eq!(old[k], new[k], "{k}");
     }
+    // An old key with nothing in it is still an old key: it warns.
+    let empty = json(&run(serde_json::json!({ "filesystem": { "allowWrite": [d], "handoffAllow": [] } })));
+    assert_eq!(empty["warnings"].as_array().unwrap().len(), 1, "{empty:#}");
+    // Both places at once add up, without a name twice.
+    let both = json(&run(serde_json::json!({ "filesystem": { "allowWrite": [d], "handoffAllow": [".vscode"] },
+        "tartaros": { "trustHandoff": { "allow": [".vscode"] } } })));
+    assert_eq!(both["trust_handoff"]["allowed"], serde_json::json!([".vscode"]));
     let _ = std::fs::remove_dir_all(dir);
 }
 

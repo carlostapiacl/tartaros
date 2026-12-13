@@ -39,8 +39,13 @@ format covers (the trust-handoff set, per-request HTTP rules) lives under a name
 | 127 | the command was not found (looked up on the `PATH` the command gets) |
 
 These are the codes of `env(1)`, `timeout(1)`, `chroot(1)` and `docker run`, so a launcher that
-already handles them needs nothing new. 126 and 127 are decided before the run starts; a binary
-the policy itself forbids reading fails inside the sandbox instead.
+already handles them needs nothing new. As with those tools, a command that exits 124 to 127 by
+itself is indistinguishable from tartaros's own: when it matters, ask `explain --json` first.
+
+126 and 127 are decided before the run starts, the way `execvp` will look the command up: on the
+`PATH` the command gets, following a `#!` line to its interpreter. What the policy hides from the
+command is not seen from there. On the Windows backend (a preview), a command that cannot be
+started is 125.
 
 Every other subcommand exits 0, 1 (the answer is no, as `explain` for a policy `run` would refuse
 or `why` for a denied access, or it failed) or 2 (bad command line).
@@ -50,7 +55,10 @@ Before 0.1.0-alpha.36 tartaros used 78 (policy refused), 2 and 1 for its own fai
 ## The policy file: `--settings`
 
 A sandbox-runtime settings file, read strictly: every field is enforced on this host, or the run is
-refused (125) and `explain` says why. An unknown field is refused too, never dropped. Schema:
+refused (125) and `explain` says why. An unknown field is refused too, never dropped. One case is
+weaker and said so instead of refused: on a Linux host that gives the run no network namespace,
+`allowedDomains` goes through a loopback broker whose port Landlock cannot pin (NET-01, in
+[limits.md](limits.md)), said at start and in `explain`; `--strict` refuses it. Schema:
 [`schema/settings/v1.json`](schema/settings/v1.json).
 
 | Field | Meaning |
@@ -61,12 +69,13 @@ refused (125) and `explain` says why. An unknown field is refused too, never dro
 | `filesystem.denyRead` | paths never readable |
 | `network.allowedDomains` | egress allowlist through the egress broker; `*.example.com` for subdomains, `localhost:N` for a loopback port |
 | `network.deniedDomains` | refused unless empty (tartaros denies by default) |
-| `network.allowUnixSockets`, `allowLocalBinding` | as in sandbox-runtime |
+| `network.allowUnixSockets` | as in sandbox-runtime on macOS; on Linux only `[]` (no AF_UNIX at all) |
+| `network.allowLocalBinding` | only `false`: grant a port with `--listen` instead |
 | `network.allowMachLookup`, `allowMachRegister` | macOS, as in sandbox-runtime |
 | `network.tlsTerminate`, `credentials` | sandbox-runtime's masked credentials ([broker.md](broker.md)) |
 | `tartaros.trustHandoff.allow` | trust-handoff names not protected in this run (`--allow-handoff`) |
 | `tartaros.trustHandoff.exempt` | directories without trust-handoff protection (`--handoff-exempt`) |
-| `tartaros.trustHandoff.scratch` | writable roots thrown away after the run (`--handoff-scratch`) |
+| `tartaros.trustHandoff.scratch` | writable roots the launcher throws away after the run, so not protected (`--handoff-scratch`); tartaros does not delete them |
 | `tartaros.requestRules` | `[{host, methods, paths}]`: the HTTP requests allowed to a domain (`--allow-request`) |
 | `$schema` | the schema URL, for an editor; not read |
 
@@ -81,7 +90,7 @@ The TOML file of `--config` is not part of the contract yet.
 
 ## Flags
 
-`tartaros run` and `explain` take the same options. Names, and the same idea in the formats people
+`tartaros run` and `explain` take the same options (`explain` also takes `--json`). Names, and the same idea in the formats people
 already know:
 
 | tartaros | sandbox-runtime settings | Deno / Node | systemd |
@@ -92,7 +101,7 @@ already know:
 | `--write-deny PATH` | `filesystem.denyWrite` | `--deny-write` | `ReadOnlyPaths=` |
 | `--allow-domain HOST[:PORT]` | `network.allowedDomains` | `--allow-net=host:port` | |
 | `--port N` | `allowedDomains: ["localhost:N"]` | `--allow-net=localhost:N` | |
-| `--listen N` / `--listen any` | `network.allowLocalBinding` (every port) | | `SocketBindAllow=tcp:N` |
+| `--listen N` / `--listen any` | | | `SocketBindAllow=tcp:N` |
 | `--net` | | `--allow-net` | |
 | `--allow-request SPEC` | | | |
 | `--allow-unix` / `--deny-unix` | `network.allowUnixSockets` | | `RestrictAddressFamilies=~AF_UNIX` |
@@ -123,8 +132,11 @@ The answer to "would `run` confine this command here, and how?", with the same o
 and without starting anything. Schema: [`schema/explain/v1.json`](schema/explain/v1.json).
 
 - `confinement`: the launcher status contract of
-  [goose#12805](https://github.com/block/goose/issues/12805). `active` is false exactly when `run`
-  would exit 125, with the reason in `refused`; `engine` names the mechanism; `covers` is
+  [goose#12805](https://github.com/block/goose/issues/12805). `active` is false when `run` would
+  refuse this policy on this host, with the reason in `refused`: `explain` makes the checks `run`
+  makes before it starts anything. What only shows once a run starts (a snapshot over
+  `--snapshot-max-bytes`, a port that cannot be bound, a key `ssh-add` rejects) can still make
+  `run` exit 125; `engine` names the mechanism; `covers` is
   `process-tree` (the command and every process it starts); `readonly` lists each write deny with
   whether it is `held` and what holding it costs (`note`).
 - `enforcement`: what holds on this host, one entry per protection: `code` (a stable dotted name
@@ -135,7 +147,9 @@ and without starting anything. Schema: [`schema/explain/v1.json`](schema/explain
 - `filesystem`, `trust_handoff`, `network` (`egress` is `none`, `allowlist` or `any`), `ssh`,
   `isolation`, `environment` (variable names only, never a value), `limits`: the policy as data.
 
-Exit 0 when `run` would run the command, 1 when it would refuse it.
+Exit 0 when `run` would run the command, 1 when it would refuse it, 2 for a bad command line.
+With `--json` the document is printed in every case, a policy refused while it is read
+included (then the policy sections are empty and `refused` says why).
 
 ## The effect log
 
@@ -147,9 +161,12 @@ each line is a JSON object, schema [`schema/effect/v1.json`](schema/effect/v1.js
  "target":"8.8.8.8:53","direction":"outside","outcome":"denied","source":"net/proc"}
 ```
 
-With `--log-format otlp` each line is an OpenTelemetry `ExportLogsServiceRequest` (the Collector
-file exporter's shape) whose log record carries the same fields as `effect.*` attributes, stamped
-with the launcher's `TRACEPARENT`. Axes, collectors and record modes: [CATALOG.md](../CATALOG.md).
+With `--log --log-format otlp` each line is an OpenTelemetry `ExportLogsServiceRequest` (the
+Collector file exporter's shape): the time as `timeUnixNano`, the event name `effect.<axis>`, the
+attributes `effect.axis`, `effect.action` (`connect` for every egress broker decision),
+`effect.target`, `effect.outcome` and `effect.source` (`tartaros/<collector>`), and
+`tartaros.action` (the original action), `tartaros.direction` and `tartaros.role`; with the
+launcher's `TRACEPARENT`, its trace and span ids. `--egress-log` is always jsonl. Axes, collectors and record modes: [CATALOG.md](../CATALOG.md).
 
 For a SIEM, an event maps onto [OCSF](https://schema.ocsf.io/) as:
 
