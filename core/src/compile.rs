@@ -12,6 +12,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use crate::Policy;
 use crate::handoff::any_depth_walk;
+use crate::handoff::is_open;
 use crate::handoff::carve;
 use crate::handoff::dedup;
 use crate::handoff::deny;
@@ -240,6 +241,10 @@ impl Policy {
                 roots.push(root);
             }
         }
+        // The paths read below are a resolved root joined with entry names, so
+        // they compare with the resolved open directories as they are.
+        let open: Vec<PathBuf> = self.handoff_open().map(|e| resolve_best_effort(e)).collect();
+        roots.retain(|r| !is_open(r, &open));
         let project = project.map(resolve_best_effort);
         let (inside, outside): (Vec<PathBuf>, Vec<PathBuf>) = roots
             .into_iter()
@@ -282,8 +287,12 @@ impl Policy {
                         } else if ft.is_dir() {
                             // Do not descend into a real `.git` dir (internals handled
                             // by the patterns) — and never follow a symlinked dir.
-                            if entry.file_name() != ".git" {
-                                stack.push(entry.path());
+                            // Nor into an exempt or scratch directory: the backend
+                            // re-opens writes there whole, so a link found in one
+                            // would spend the budget on what is not protected.
+                            let path = entry.path();
+                            if entry.file_name() != ".git" && !is_open(&path, &open) {
+                                stack.push(path);
                             }
                         }
                     }
@@ -348,10 +357,14 @@ impl Policy {
             return Vec::new();
         }
         let names = self.handoff_config_names();
+        let open: Vec<PathBuf> = self.handoff_open().map(|e| resolve_best_effort(e)).collect();
         let mut out = Vec::new();
         for root in &self.writable_roots {
-            expand_root(root, &names, self.protect_home_handoff, &mut out);
+            expand_root(root, &names, self.protect_home_handoff, &open, &mut out);
         }
+        // The walk does not enter an open directory, but a rule found outside one
+        // can still land in it (a `.git` pointer or a dangling link resolved
+        // there): drop those here, as before the walk was pruned.
         out.retain(|r| !self.handoff_exempted(&r.path));
         // Upward check: a writable root named INSIDE a handoff surface (e.g. under
         // `<repo>/.git/hooks/`) is denied wholesale — the downward walk can't see

@@ -239,7 +239,17 @@ pub(crate) fn carve(dir: &Path, denied: &[PathBuf], out: &mut Vec<PathBuf>) {
     }
 }
 
-pub(crate) fn expand_root(root: &Path, names: &[&str], home: bool, out: &mut Vec<FsRule>) {
+/// Expand one writable root into its trust-handoff denies. `open` holds the
+/// resolved `handoff_exempt` and `handoff_scratch` directories: the walk does
+/// not enter them, since every rule it would find there is dropped afterwards
+/// (`Policy::trust_handoff_rules` keeps that filter, so a directory missed here,
+/// a case-folded name say, costs time and nothing else). A root that is itself
+/// open (a scratch root) is not walked at all.
+pub(crate) fn expand_root(root: &Path, names: &[&str], home: bool, open: &[PathBuf], out: &mut Vec<FsRule>) {
+    let real = resolve_best_effort(root);
+    if is_open(&real, open) {
+        return;
+    }
     // Top-level config handoff files: deny even if absent.
     for name in names {
         out.push(deny(root.join(name), true));
@@ -250,12 +260,23 @@ pub(crate) fn expand_root(root: &Path, names: &[&str], home: bool, out: &mut Vec
             out.push(deny(root.join(name), true));
         }
     }
-    walk(root, 0, true, names, home, out);
+    walk(root, &real, 0, true, names, home, open, out);
+}
+
+/// Whether the resolved directory `real` lies in one of the `open` ones.
+pub(crate) fn is_open(real: &Path, open: &[PathBuf]) -> bool {
+    open.iter().any(|o| real.starts_with(o))
 }
 
 /// Recursive walk. At each directory, protect a repo's git handoff files if the
 /// directory is a git repo, and protect any config handoff files that exist.
-pub(crate) fn walk(dir: &Path, depth: usize, is_root: bool, names: &[&str], home: bool, out: &mut Vec<FsRule>) {
+/// `real` is `dir` resolved: the walk follows no symlink, so it is the resolved
+/// root joined with the same names, and the check against `open` costs no
+/// system call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk(dir: &Path, real: &Path, depth: usize, is_root: bool, names: &[&str], home: bool, open: &[PathBuf], out: &mut Vec<FsRule>) {
+    #[cfg(test)]
+    crate::tests::WALKED.with(|w| w.borrow_mut().push(real.to_path_buf()));
     if depth > MAX_WALK_DEPTH {
         // Fail-safe: beyond the discovery bound we cannot verify which
         // trust-handoff paths live below, so deny write to the whole subtree
@@ -342,7 +363,13 @@ pub(crate) fn walk(dir: &Path, depth: usize, is_root: bool, names: &[&str], home
         if path.file_name().and_then(|n| n.to_str()) == Some(".git") {
             continue;
         }
-        walk(&path, depth + 1, false, names, home, out);
+        // Nor into an exempt or scratch directory: what it holds is not
+        // protected, so reading it (a `node_modules`, a module cache) only costs.
+        let real_child = real.join(entry.file_name());
+        if is_open(&real_child, open) {
+            continue;
+        }
+        walk(&path, &real_child, depth + 1, false, names, home, open, out);
     }
 }
 
