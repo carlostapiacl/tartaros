@@ -5,6 +5,66 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Changed
+
+- **The interface is written down and versioned** ([`docs/interface.md`](docs/interface.md)):
+  the flags, the `--settings` file, the exit codes, `explain --json` and the effect log, each
+  JSON document with a published JSON Schema (`docs/schema/`, also printed by the new
+  `tartaros schema explain|settings|effect`). A change that breaks a reader now ships first as a
+  deprecation, and `cli/tests/interface.rs` fails on one that is not made in the document too.
+  It extends what launchers already read instead of inventing a format: sandbox-runtime's
+  settings, the exit codes of `env`, `timeout` and `docker run`, JSON Schema 2020-12, and a
+  mapping of effect events onto OCSF.
+- **Exit codes of `run` follow `env(1)`, `timeout(1)` and `docker run`.** tartaros's own
+  failures exit 125 (a bad command line, a policy this host cannot enforce, a failure to
+  start), a command that cannot be executed 126 and one that is not found 127, so none of them
+  passes for the command's own code. They were 78, 2 and 1, and a missing command on macOS came
+  back as 71 from `sandbox-exec`. The command's code, 128+N for a signal and 124 for a timeout
+  are unchanged. Other subcommands exit 0, 1 or 2; `explain` exits 1 (was 78) for a policy
+  `run` would refuse.
+- **`explain --json` has the shape of schema version 1:** `$schema`, `schema_version` and
+  `tool {name, version, backend}` say what it is; `confinement` (the launcher status contract)
+  is unchanged; `enforcement` is a list of `{code, level, message}` instead of sentences;
+  `warnings` lists deprecations; the policy is grouped into `filesystem`, `trust_handoff`,
+  `network` (with `egress: none|allowlist|any` in place of a debug string), `ssh`, `isolation`,
+  `environment` and `limits`. `tartaros` and `blocked` are gone (`tool.version`,
+  `confinement.refused`).
+- **Effect events carry `"v":1`**, the version of their format.
+
+### Added
+
+- **tartaros's own settings fields have a top-level `tartaros` object:**
+  `tartaros.trustHandoff.{allow, exempt, scratch}` and `tartaros.requestRules`.
+  sandbox-runtime drops unknown keys inside `filesystem` and `network` without a word, so a
+  file read by both lost them there; a `$schema` key is accepted too.
+
+### Deprecated
+
+- `filesystem.handoffAllow`, `filesystem.handoffExempt`, `filesystem.handoffScratch` and
+  `network.requestRules` in a settings file: they still work in this release, with a notice
+  on stderr and in `explain --json` `warnings`.
+
+### Fixed
+
+- **`explain` agrees with `run` on what it refuses.** `explain` checked only what the host
+  lacks, so `run` refused policies `explain` reported active: `--max-mem` on macOS, `--net`
+  with `--allow-domain`, a request rule for a domain that is not allowed, a masked credential
+  not set, a missing `--ssh-key` or `SSH_AUTH_SOCK`, a `--log` in a directory that does not
+  exist, the snapshot store inside a writable root, a secret exposed in another process. Both
+  now make the same checks before anything starts (`cli/src/preflight.rs`), and `explain` takes
+  `run`'s snapshot options.
+- **`explain --json` prints its document in every case:** a policy refused while it is read (a
+  settings field it cannot hold, an unknown field) used to leave stdout empty; now `active` is
+  false with the reason in `refused`, and an unknown settings field exits 1 like any refusal.
+- **A command is looked up the way `execvp` will**, on the `PATH` the command gets (`--env PATH`
+  after `--env PATH=…` included) and through its `#!` line, so a script whose interpreter is
+  missing exits 127 instead of the sandbox engine's code. An argument that is not UTF-8 exits
+  125 (it panicked with 101).
+- `explain --json` lists a write-deny pattern macOS holds in `confinement.readonly` and
+  `filesystem.write_denied`, and a read-deny pattern in `filesystem.read_denied`.
+- On Windows, a settings file with `allowUnixSockets` or `allowMachLookup` is refused instead
+  of applied without them.
+
 ## [0.1.0-alpha.35] — 2026-12-13
 
 ### Fixed

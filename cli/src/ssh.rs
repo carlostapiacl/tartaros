@@ -36,6 +36,33 @@ fn ssh_command_override(p: &Policy) -> bool {
         .any(|entry| entry.split('=').next() == Some("GIT_SSH_COMMAND"))
 }
 
+/// What `setup` would refuse, checked without starting anything: the policy
+/// ([`refusal`]), the launcher's agent socket for `--ssh-agent`, and each
+/// `--ssh-key` readable. For `explain` (preflight); `setup` still has the last word.
+pub(crate) fn preflight(p: &Policy) -> Option<String> {
+    if let Some(reason) = refusal(p) {
+        return Some(reason.to_string());
+    }
+    #[cfg(unix)]
+    if p.ssh_agent {
+        use std::os::unix::fs::FileTypeExt;
+        let Some(path) = std::env::var_os("SSH_AUTH_SOCK").filter(|v| !v.is_empty()) else {
+            return Some("--ssh-agent requires SSH_AUTH_SOCK in the launcher's environment".into());
+        };
+        match std::fs::metadata(&path) {
+            Ok(m) if m.file_type().is_socket() => {}
+            Ok(_) => return Some("SSH_AUTH_SOCK does not point to a Unix socket".into()),
+            Err(e) => return Some(format!("SSH_AUTH_SOCK: {e}")),
+        }
+    }
+    for key in &p.ssh_keys {
+        if let Err(e) = std::fs::File::open(key) {
+            return Some(format!("SSH key {}: {e}", key.display()));
+        }
+    }
+    None
+}
+
 #[cfg(not(unix))]
 pub(crate) fn setup(p: &mut Policy) -> Result<(), String> {
     refusal(p).map_or(Ok(()), |reason| Err(reason.into()))

@@ -30,9 +30,9 @@ fn read_denied(home: &Path, args: &[&str]) -> Vec<String> {
         .output()
         .unwrap();
     // explain prints the policy even when the run would be refused (hostile-code
-    // and multi-tenant exit 78 on macOS, where Seatbelt cannot isolate PIDs).
+    // and multi-tenant exit 1 on macOS, where Seatbelt cannot isolate PIDs).
     let policy: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    policy["read_denied"]
+    policy["filesystem"]["read_denied"]
         .as_array()
         .unwrap()
         .iter()

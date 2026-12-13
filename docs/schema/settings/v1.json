@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://carlostapiacl.github.io/tartaros/schema/settings/v1.json",
+  "title": "tartaros --settings file, version 1",
+  "description": "The sandbox-runtime (srt) settings format that tartaros reads, plus tartaros's own fields in the top-level `tartaros` object. tartaros refuses an unknown field and any field it cannot guarantee on this host (`run` exits 125, `explain` exits 1); it never drops one in silence. sandbox-runtime ignores the `tartaros` object, so a file shared with srt is confined without those protections there. See docs/interface.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "filesystem": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowWrite": { "$ref": "#/$defs/paths", "description": "Writable roots: concrete paths, no patterns." },
+        "denyWrite": { "$ref": "#/$defs/paths", "description": "Paths or patterns never writable. A pattern this backend cannot hold is refused." },
+        "allowRead": { "$ref": "#/$defs/paths" },
+        "denyRead": { "$ref": "#/$defs/paths" },
+        "handoffExempt": { "$ref": "#/$defs/paths", "deprecated": true, "description": "Moved to tartaros.trustHandoff.exempt." },
+        "handoffAllow": { "$ref": "#/$defs/strings", "deprecated": true, "description": "Moved to tartaros.trustHandoff.allow." },
+        "handoffScratch": { "$ref": "#/$defs/paths", "deprecated": true, "description": "Moved to tartaros.trustHandoff.scratch." }
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowedDomains": { "$ref": "#/$defs/strings", "description": "Egress allowlist; `*.example.com` for subdomains, `localhost:N` for a loopback port." },
+        "deniedDomains": { "$ref": "#/$defs/strings", "description": "Refused unless empty: tartaros denies by default." },
+        "allowUnixSockets": { "$ref": "#/$defs/paths", "description": "macOS: socket paths. Linux: only [] (no AF_UNIX)." },
+        "allowLocalBinding": { "const": false, "description": "Only false: grant a port with --listen." },
+        "allowMachLookup": { "$ref": "#/$defs/strings", "description": "macOS." },
+        "allowMachRegister": { "$ref": "#/$defs/strings", "description": "macOS." },
+        "tlsTerminate": { "type": ["object", "null"], "description": "As in sandbox-runtime: the TLS termination masked credentials need." },
+        "requestRules": { "$ref": "#/$defs/requestRules", "deprecated": true, "description": "Moved to tartaros.requestRules." }
+      }
+    },
+    "credentials": { "type": ["object", "null"], "description": "sandbox-runtime's masked credentials. Env vars are masked by the egress broker; what it cannot mask is refused by name (docs/broker.md)." },
+    "tartaros": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "tartaros's own fields.",
+      "properties": {
+        "trustHandoff": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allow": { "$ref": "#/$defs/strings", "description": "Trust-handoff names not protected in this run (--allow-handoff)." },
+            "exempt": { "$ref": "#/$defs/paths", "description": "Directories where the trust-handoff set is not protected (--handoff-exempt)." },
+            "scratch": { "$ref": "#/$defs/paths", "description": "Writable roots the launcher throws away after the run, where the set is not protected (--handoff-scratch); tartaros does not delete them. Each must also be in filesystem.allowWrite." }
+          }
+        },
+        "requestRules": { "$ref": "#/$defs/requestRules" }
+      }
+    }
+  },
+  "$defs": {
+    "strings": { "type": "array", "items": { "type": "string" } },
+    "paths": { "type": "array", "items": { "type": "string" } },
+    "requestRules": {
+      "type": "array",
+      "description": "Per-host HTTP rules (--allow-request): upper-case methods (none for any) and path prefixes starting with /.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["host"],
+        "properties": {
+          "host": { "type": "string" },
+          "methods": { "$ref": "#/$defs/strings" },
+          "paths": { "$ref": "#/$defs/strings" }
+        }
+      }
+    }
+  }
+}

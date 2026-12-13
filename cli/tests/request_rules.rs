@@ -19,9 +19,9 @@ fn a_rule_is_in_explain_and_a_wrong_one_refuses_the_run() {
     let out = tartaros(&["explain", "--json", "--write", d, "--allow-domain", "api.github.com",
         "--allow-request", "GET,POST api.github.com/repos/acme/"]);
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
-    assert_eq!(v["request_rules"][0]["host"], "api.github.com");
-    assert_eq!(v["request_rules"][0]["methods"], serde_json::json!(["GET", "POST"]));
-    assert_eq!(v["request_rules"][0]["paths"], serde_json::json!(["/repos/acme/"]));
+    assert_eq!(v["network"]["request_rules"][0]["host"], "api.github.com");
+    assert_eq!(v["network"]["request_rules"][0]["methods"], serde_json::json!(["GET", "POST"]));
+    assert_eq!(v["network"]["request_rules"][0]["paths"], serde_json::json!(["/repos/acme/"]));
     for bad in [
         vec!["--allow-domain", "api.github.com", "--allow-request", "GET example.com"],
         vec!["--allow-domain", "api.github.com", "--allow-request", "get api.github.com"],
@@ -31,7 +31,7 @@ fn a_rule_is_in_explain_and_a_wrong_one_refuses_the_run() {
         a.extend(bad.iter().copied());
         a.extend(["--", "/usr/bin/true"]);
         let o = tartaros(&a);
-        assert_eq!(o.status.code(), Some(78), "{bad:?}: {}", String::from_utf8_lossy(&o.stderr));
+        assert_eq!(o.status.code(), Some(125), "{bad:?}: {}", String::from_utf8_lossy(&o.stderr));
     }
     let _ = std::fs::remove_dir_all(dir);
 }

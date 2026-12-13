@@ -1,11 +1,10 @@
 //! `--settings`: map a sandbox-runtime settings.json onto the generic policy,
-//! refusing (exit 78) anything it cannot guarantee.
+//! refusing (exit 125) anything it cannot guarantee.
 
 use serde::Deserialize;
 #[cfg(not(target_os = "macos"))]
 use crate::policy_file::glob_base;
 use tartaros_core::Access;
-use crate::EXIT_POLICY_REFUSED;
 use tartaros_core::FsRule;
 use crate::policy_file::MASKED;
 use tartaros_core::Network;
@@ -14,7 +13,6 @@ use tartaros_core::Policy;
 use crate::policy_file::RequestRuleFile;
 use crate::policy_file::add_request_rule;
 use crate::policy_file::anchor_glob;
-use std::process::exit;
 use crate::policy_file::expand_path;
 use crate::policy_file::mask_spec;
 
@@ -34,6 +32,41 @@ struct SandboxSettings {
     /// `network.tlsTerminate`, where sandbox-runtime's schema puts it.
     #[serde(default)]
     pub(crate) credentials: Option<serde_json::Value>,
+    /// tartaros's own fields, in one object of their own (docs/interface.md §
+    /// Settings file). sandbox-runtime drops keys it does not know inside
+    /// `filesystem` and `network` without a word, so a file read by both would
+    /// lose them there; here a reader that does not know them sees one object
+    /// it skips, and a new key upstream cannot collide with ours.
+    #[serde(default)]
+    pub(crate) tartaros: TartarosSettings,
+    /// The JSON Schema the file follows, for an editor; not read.
+    #[serde(default, rename = "$schema")]
+    pub(crate) _schema: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TartarosSettings {
+    #[serde(default, rename = "trustHandoff")]
+    pub(crate) trust_handoff: TrustHandoffSettings,
+    /// `[{host, methods, paths}]`, see --allow-request.
+    #[serde(default, rename = "requestRules")]
+    pub(crate) request_rules: Vec<RequestRuleFile>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TrustHandoffSettings {
+    /// Trust-handoff names not protected in this run — `--allow-handoff`.
+    #[serde(default)]
+    pub(crate) allow: Vec<String>,
+    /// Directories where the trust-handoff set is not protected — `--handoff-exempt`.
+    #[serde(default)]
+    pub(crate) exempt: Vec<String>,
+    /// Writable roots thrown away after the run, where the trust-handoff set is
+    /// not protected — `--handoff-scratch`.
+    #[serde(default)]
+    pub(crate) scratch: Vec<String>,
 }
 
 /// Does a settings value ask for anything? `null`, `{}`, `[]` and objects made
@@ -58,18 +91,15 @@ struct SandboxFs {
     pub(crate) allow_read: Vec<String>,
     #[serde(default, rename = "denyRead")]
     pub(crate) deny_read: Vec<String>,
-    /// tartaros's own extension (sandbox-runtime has no such field): directories
-    /// where the trust-handoff set is not protected — `--handoff-exempt`.
+    /// Deprecated: `tartaros.trustHandoff.exempt`.
     #[serde(default, rename = "handoffExempt")]
-    pub(crate) handoff_exempt: Vec<String>,
-    /// tartaros's own extension: trust-handoff names not protected in this run
-    /// — `--allow-handoff`.
+    pub(crate) handoff_exempt: Option<Vec<String>>,
+    /// Deprecated: `tartaros.trustHandoff.allow`.
     #[serde(default, rename = "handoffAllow")]
-    pub(crate) handoff_allow: Vec<String>,
-    /// tartaros's own extension: writable roots thrown away after the run, where
-    /// the trust-handoff set is not protected — `--handoff-scratch`.
+    pub(crate) handoff_allow: Option<Vec<String>>,
+    /// Deprecated: `tartaros.trustHandoff.scratch`.
     #[serde(default, rename = "handoffScratch")]
-    pub(crate) handoff_scratch: Vec<String>,
+    pub(crate) handoff_scratch: Option<Vec<String>>,
 }
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -79,9 +109,9 @@ struct SandboxFs {
 struct SandboxNet {
     #[serde(default, rename = "allowedDomains")]
     pub(crate) allowed_domains: Vec<String>,
-    /// tartaros's own extension: `[{host, methods, paths}]`, see --allow-request.
+    /// Deprecated: `tartaros.requestRules`.
     #[serde(default, rename = "requestRules")]
-    pub(crate) request_rules: Vec<RequestRuleFile>,
+    pub(crate) request_rules: Option<Vec<RequestRuleFile>>,
     #[serde(default, rename = "deniedDomains")]
     pub(crate) denied_domains: Vec<String>,
     #[serde(default, rename = "allowUnixSockets")]
@@ -182,22 +212,20 @@ pub(crate) fn is_path_pattern(x: &str) -> bool {
 }
 
 fn refuse_glob(origin: &str, x: &str) -> ! {
-    eprintln!("tartaros: {origin}: cannot enforce the glob pattern '{x}' on this backend — TartarOS has no general glob engine (Landlock matches by inode). Use a concrete path, the built-in trust-handoff set (.git/.claude/.codex/.opencode/.mcp.json/…), or the macOS backend for single-* globs. Refusing (apply-fully-or-refuse).");
-    exit(EXIT_POLICY_REFUSED);
+    crate::refuse(format!("tartaros: {origin}: cannot enforce the glob pattern '{x}' on this backend — TartarOS has no general glob engine (Landlock matches by inode). Use a concrete path, the built-in trust-handoff set (.git/.claude/.codex/.opencode/.mcp.json/…), or the macOS backend for single-* globs. Refusing (apply-fully-or-refuse)."));
 }
 
 /// A grant (`--write`, `--read-allow`, `allowWrite`, `allowRead`, …) names a
 /// concrete path: no pattern is expanded into grants. Refused rather than taken
 /// as a literal path that does not exist, which would grant nothing in silence.
 pub(crate) fn refuse_allow_pattern(origin: &str, x: &str) -> ! {
-    eprintln!("tartaros: {origin}: '{x}' is a glob pattern; a grant takes only a concrete path (a pattern would grant what it happens to match). Name the directory itself. Refusing (apply-fully-or-refuse).");
-    exit(EXIT_POLICY_REFUSED);
+    crate::refuse(format!("tartaros: {origin}: '{x}' is a glob pattern; a grant takes only a concrete path (a pattern would grant what it happens to match). Name the directory itself. Refusing (apply-fully-or-refuse)."));
 }
 
 /// Apply one deny path or pattern, read or write, from any source: a settings
 /// file's `denyRead`/`denyWrite`, the `--read-deny`/`--write-deny` flags or a
 /// policy file's `read_denies`/`write_denies`. One function, so a pattern means
-/// the same thing, and is refused in the same cases (exit 78), wherever it is
+/// the same thing, and is refused in the same cases (exit 125), wherever it is
 /// written. `origin` names the source in a refusal.
 pub(crate) fn apply_deny(p: &mut Policy, x: &str, write: bool, read: bool, origin: &str, verbose: bool) {
     #[cfg(target_os = "macos")]
@@ -225,12 +253,11 @@ pub(crate) fn apply_deny(p: &mut Policy, x: &str, write: bool, read: bool, origi
                 // No any-depth read rule without a pattern engine (POL-01):
                 // accepting it as a write deny would leave the path readable.
                 if read {
-                    eprintln!(
+                    crate::refuse(format!(
                         "tartaros: {origin}: cannot guarantee an any-depth read-deny pattern '{x}' \
                          (no any-depth read rule on this backend); use a concrete path. \
                          Refusing to run (apply-fully-or-refuse)."
-                    );
-                    exit(EXIT_POLICY_REFUSED);
+                    ));
                 }
                 // Held on every existing match (any_depth_rules, once the
                 // writable roots are known); a new one where the trust-handoff
@@ -257,11 +284,10 @@ pub(crate) fn apply_deny(p: &mut Policy, x: &str, write: bool, read: bool, origi
 }
 
 pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| { eprintln!("read {path}: {e}"); exit(2); });
-    let s: SandboxSettings = serde_json::from_str(&text).unwrap_or_else(|e| { eprintln!("parse {path}: {e}"); exit(2); });
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| { crate::refuse(format!("tartaros: read {path}: {e}")) });
+    let s: SandboxSettings = serde_json::from_str(&text).unwrap_or_else(|e| { crate::refuse(format!("tartaros: parse {path}: {e}")) });
     let refuse = |what: &str| -> ! {
-        eprintln!("tartaros: --settings: cannot guarantee {what} on this backend; refusing to run (apply-fully-or-refuse).");
-        exit(EXIT_POLICY_REFUSED);
+        crate::refuse(format!("tartaros: --settings: cannot guarantee {what} on this backend; refusing to run (apply-fully-or-refuse)."));
     };
     // Filesystem. Each pattern is classified after unwrapping single-char classes
     // (a caller.s `.vscod[e]` is really a literal path). Literals map to the generic
@@ -277,10 +303,26 @@ pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
     }
     for x in &s.filesystem.deny_read.clone() { apply_deny(p, x, false, true, "--settings", verbose); }
     for x in &s.filesystem.deny_write.clone() { apply_deny(p, x, true, false, "--settings", verbose); }
-    for x in &s.filesystem.handoff_exempt { p.handoff_exempt.push(PathBuf::from(expand_path(x))); }
-    p.handoff_allow.extend(s.filesystem.handoff_allow.iter().cloned());
-    for x in &s.filesystem.handoff_scratch { p.handoff_scratch.push(PathBuf::from(expand_path(x))); }
-    for r in &s.network.request_rules { add_request_rule(r.host.clone(), r.methods.clone(), r.paths.clone()); }
+    // tartaros's own fields: in the `tartaros` object, and (deprecated) where
+    // they were first put, inside sandbox-runtime's own objects.
+    for (old, new, given) in [
+        ("filesystem.handoffExempt", "tartaros.trustHandoff.exempt", s.filesystem.handoff_exempt.is_some()),
+        ("filesystem.handoffAllow", "tartaros.trustHandoff.allow", s.filesystem.handoff_allow.is_some()),
+        ("filesystem.handoffScratch", "tartaros.trustHandoff.scratch", s.filesystem.handoff_scratch.is_some()),
+        ("network.requestRules", "tartaros.requestRules", s.network.request_rules.is_some()),
+    ] {
+        if given {
+            crate::deprecated("settings.moved", format!("--settings: `{old}` moved to `{new}`; the old place still works in this release and goes in a later one"));
+        }
+    }
+    let th = &s.tartaros.trust_handoff;
+    let old_list = |v: &Option<Vec<String>>| v.clone().unwrap_or_default();
+    for x in old_list(&s.filesystem.handoff_exempt).iter().chain(&th.exempt) { p.handoff_exempt.push(PathBuf::from(expand_path(x))); }
+    for n in old_list(&s.filesystem.handoff_allow).iter().chain(&th.allow) {
+        if !p.handoff_allow.contains(n) { p.handoff_allow.push(n.clone()); }
+    }
+    for x in old_list(&s.filesystem.handoff_scratch).iter().chain(&th.scratch) { p.handoff_scratch.push(PathBuf::from(expand_path(x))); }
+    for r in s.network.request_rules.iter().flatten().chain(&s.tartaros.request_rules) { add_request_rule(r.host.clone(), r.methods.clone(), r.paths.clone()); }
     // Network: we default-deny. Anything we cannot enforce in-sandbox is refused.
     p.network = Some(Network::Denied);
     // Per-domain egress IS enforceable: the broker runs as a CONNECT/forward proxy
@@ -300,12 +342,11 @@ pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
             LoopbackEntry::Port(n) => p.local_ports.push(n),
             LoopbackEntry::External => domains.push(e.clone()),
             LoopbackEntry::Unbounded => {
-                eprintln!(
+                crate::refuse(format!(
                     "tartaros: --settings: loopback allowedDomains entry '{e}' is unbounded — \
                      grant a local service by an explicit port (localhost:N / 127.0.0.1:N / [::1]:N), \
                      not a bare host or a wildcard. Refusing (apply-fully-or-refuse)."
-                );
-                exit(EXIT_POLICY_REFUSED);
+                ));
             }
         }
     }
@@ -337,9 +378,12 @@ pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
         if s.network.allow_unix_sockets.is_empty() {
             p.deny_unix_sockets = true; // [] = no AF_UNIX at all
         } else {
-            eprintln!("tartaros: --settings: cannot allow a specific AF_UNIX socket by path — the Linux/seccomp backend filters AF_UNIX all-or-nothing, not per path. Use an empty list to deny all, or run the macOS (Seatbelt) backend for per-path allow. Refusing (apply-fully-or-refuse).");
-            exit(EXIT_POLICY_REFUSED);
+            crate::refuse(format!("tartaros: --settings: cannot allow a specific AF_UNIX socket by path — the Linux/seccomp backend filters AF_UNIX all-or-nothing, not per path. Use an empty list to deny all, or run the macOS (Seatbelt) backend for per-path allow. Refusing (apply-fully-or-refuse)."));
         }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    if !s.network.allow_unix_sockets.is_empty() {
+        refuse("allowUnixSockets");
     }
     if s.network.allow_local_binding {
         refuse("blanket local binding (grant a concrete port with a port rule instead)");
@@ -358,9 +402,12 @@ pub(crate) fn apply_settings_file(p: &mut Policy, path: &str, verbose: bool) {
     #[cfg(target_os = "linux")]
     {
         if !s.network.allow_mach_lookup.is_empty() || !s.network.allow_mach_register.is_empty() {
-            eprintln!("tartaros: --settings: allowMachLookup/allowMachRegister are macOS-only (Mach is a Darwin IPC primitive with no Linux equivalent). Run a headless-browser role under the macOS (Seatbelt) backend. Refusing (apply-fully-or-refuse).");
-            exit(EXIT_POLICY_REFUSED);
+            crate::refuse(format!("tartaros: --settings: allowMachLookup/allowMachRegister are macOS-only (Mach is a Darwin IPC primitive with no Linux equivalent). Run a headless-browser role under the macOS (Seatbelt) backend. Refusing (apply-fully-or-refuse)."));
         }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    if !s.network.allow_mach_lookup.is_empty() || !s.network.allow_mach_register.is_empty() {
+        refuse("allowMachLookup/allowMachRegister (macOS only)");
     }
     // Strict: a settings-driven run is guaranteed-or-abort.
     p.strict = true;

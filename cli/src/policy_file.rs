@@ -4,10 +4,8 @@
 use serde::Deserialize;
 #[cfg(not(target_os = "macos"))]
 use std::path::PathBuf;
-use crate::EXIT_POLICY_REFUSED;
 use tartaros_core::Policy;
 use crate::settings::asks_for_something;
-use std::process::exit;
 
 /// A policy file (TOML) — declare a role's confinement once, apply it on any OS.
 /// Flags on the command line override / append to it.
@@ -200,8 +198,7 @@ pub(crate) fn add_request_rule(host: String, methods: Vec<String>, paths: Vec<St
 /// a space, the host and an optional path prefix.
 pub(crate) fn parse_allow_request(spec: &str) {
     let Some((methods, rest)) = spec.trim().split_once(char::is_whitespace) else {
-        eprintln!("error: --allow-request \"METHODS host[/path]\", e.g. \"GET api.github.com\" or \"POST api.github.com/repos/acme/\"");
-        exit(2);
+        crate::usage(format!("error: --allow-request \"METHODS host[/path]\", e.g. \"GET api.github.com\" or \"POST api.github.com/repos/acme/\""));
     };
     let methods: Vec<String> = if methods == "*" { Vec::new() } else { methods.split(',').map(|m| m.trim().to_string()).collect() };
     let rest = rest.trim();
@@ -213,30 +210,30 @@ pub(crate) fn parse_allow_request(spec: &str) {
 }
 
 /// The rules, validated, and each host checked against the policy: it must be
-/// an allowed egress domain, and one TLS termination may reach. Refused (78) otherwise.
+/// an allowed egress domain, and one TLS termination may reach. Refused (125) otherwise.
 pub(crate) fn request_rules(p: &Policy) -> Option<std::sync::Arc<tartaros_broker::rules::Rules>> {
+    checked_request_rules(p).unwrap_or_else(|e| crate::refuse(format!("tartaros: {e}")))
+}
+
+/// [`request_rules`] without refusing: the reason, for `explain` (preflight).
+pub(crate) fn checked_request_rules(p: &Policy) -> Result<Option<std::sync::Arc<tartaros_broker::rules::Rules>>, String> {
     let list = REQUEST_RULES.lock().unwrap().clone();
     if list.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let rules = tartaros_broker::rules::Rules::new(list.clone()).unwrap_or_else(|e| {
-        eprintln!("tartaros: {e}; refusing to run.");
-        exit(EXIT_POLICY_REFUSED);
-    });
+    let rules = tartaros_broker::rules::Rules::new(list.clone()).map_err(|e| format!("{e}; refusing to run."))?;
     let excluded = MASKED.get().map(|m| m.exclude.clone()).unwrap_or_default();
     let allowed_hosts: Vec<String> = crate::egress::permissions(&p.allow_domains).map(|(host, _)| host).collect();
     for r in &list {
         let name = r.host.trim_start_matches('.');
         if !tartaros_broker::host_covered(&allowed_hosts, name) {
-            eprintln!("tartaros: request rule for {}: not an allowed egress domain (--allow-domain); refusing to run.", r.host);
-            exit(EXIT_POLICY_REFUSED);
+            return Err(format!("request rule for {}: not an allowed egress domain (--allow-domain); refusing to run.", r.host));
         }
         if tartaros_broker::host_covered(&excluded, name) {
-            eprintln!("tartaros: request rule for {}: tlsTerminate.excludeDomains excludes it, so its requests cannot be read; refusing to run.", r.host);
-            exit(EXIT_POLICY_REFUSED);
+            return Err(format!("request rule for {}: tlsTerminate.excludeDomains excludes it, so its requests cannot be read; refusing to run.", r.host));
         }
     }
-    Some(std::sync::Arc::new(rules))
+    Ok(Some(std::sync::Arc::new(rules)))
 }
 /// The run's CA directory, removed when the run ends.
 pub(crate) static MASK_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();

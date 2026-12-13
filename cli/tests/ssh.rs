@@ -26,7 +26,7 @@ fn explain_ssh_and_destination_ports() {
         .unwrap();
     let policy: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        policy["egress_permissions"],
+        policy["network"]["permissions"],
         serde_json::json!([
             { "host": "github.com", "port": 22 },
             { "host": "example.com", "port": 443 },
@@ -58,7 +58,7 @@ fn explain_ssh_and_destination_ports() {
     assert_eq!(policy["ssh"]["agent"], true);
     #[cfg(target_os = "linux")]
     {
-        assert_eq!(forwarded.status.code(), Some(78));
+        assert_eq!(forwarded.status.code(), Some(1));
         assert!(policy["confinement"]["refused"]
             .as_str()
             .unwrap()
@@ -110,10 +110,10 @@ ssh_known_hosts = "trusted-hosts"
     std::fs::remove_dir_all(dir).unwrap();
     let policy: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(
-        policy["egress_permissions"][0],
+        policy["network"]["permissions"][0],
         serde_json::json!({ "host": ".github.com", "port": 22 })
     );
-    assert_eq!(policy["egress_permissions"][1]["port"], 443);
+    assert_eq!(policy["network"]["permissions"][1]["port"], 443);
     let cwd = std::env::current_dir().unwrap();
     assert_eq!(
         policy["ssh"]["keys"][0],

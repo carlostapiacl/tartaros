@@ -74,7 +74,7 @@ fn strict_allow_domain_runs_in_its_own_network_namespace_or_refuses() {
         let env = std::fs::read_to_string(dir.join("env")).unwrap();
         assert!(env.lines().any(|l| l.starts_with("HTTPS_PROXY=http://127.0.0.1:")), "{env}");
     } else {
-        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert_eq!(out.status.code(), Some(125), "{err}");
         assert!(err.contains("NET-01"), "{err}");
         assert!(!dir.join("ifaces").exists(), "the command ran");
         let explain = Command::new(BIN)

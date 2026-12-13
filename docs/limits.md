@@ -66,7 +66,7 @@ than you asked for.
   starts (`.git` included), and a new one only where the trust-handoff set holds
   that name (a top-level one, a repository's git internals); a new match in a
   nested directory is not held. A pattern with no base (`**/node_modules`) or with
-  a `**` inside the suffix is refused on Linux (exit 78), except a handoff name and
+  a `**` inside the suffix is refused on Linux (exit 125), except a handoff name and
   the git surfaces the trust-handoff set holds (`.git/modules/**/{config,hooks}`,
   `.git/worktrees/**/{config.worktree,commondir}`). A relative base is taken from
   the working directory and a symlinked prefix is resolved, on both. A class of
@@ -75,7 +75,7 @@ than you asked for.
 - **Patterns in flags and TOML policies.** Since the release after
   0.1.0-alpha.28, a `--write-deny`/`--read-deny` value or a `write_denies`/
   `read_denies` entry with `*` or `?` is a pattern, read exactly as the
-  settings-file `denyWrite`/`denyRead` above (held, or refused with exit 78);
+  settings-file `denyWrite`/`denyRead` above (held, or refused with exit 125);
   before, it was taken as a literal path that never exists and protected nothing,
   with no warning. A grant with `*` or `?` (`--write`, `--read-allow`,
   `writable_roots`, `read_allows`) is refused. Brackets alone are a literal name,
@@ -215,7 +215,7 @@ than you asked for.
   ports can use `--listen any` on Linux, which runs only where the run gets its own
   empty network namespace (no other network grant, root or user namespaces):
   there the only address is the run's own loopback. Anywhere else it is refused
-  with exit 78, and on macOS always.
+  with exit 125, and on macOS always.
 
 - **Domain egress where Linux allows no namespace.** Landlock's network filter
   is port-based, not address-based, so a port grant alone cannot stop an agent
@@ -332,7 +332,7 @@ both tiers (2026-10-26, 0.1.0-alpha.17).
   the agent is another user, who cannot read tartaros's environment (measured: the
   agent holds the sentinel, no variable of its holds the value, the credential's
   host receives the real one). On the `appcontainer` tier they are refused
-  (exit 78): it has no broker channel.
+  (exit 125): it has no broker channel.
 - **No Schannel inside the `sandbox-user` tier.** Windows refuses SSPI credentials
   to a restricted token, so a client on the system TLS stack fails every HTTPS
   connection with `SEC_E_NO_CREDENTIALS` under the `WRITE_RESTRICTED` runner below:

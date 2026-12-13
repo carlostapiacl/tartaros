@@ -31,7 +31,7 @@ pub use paths::*;
 pub use profile::*;
 pub use effect::{
     Axis, Collector, DiscardSink, Direction, EffectEvent, EffectSink, FilterSink, JsonlSink, OtlpSink,
-    Outcome, RecordMode, TraceContext, VecSink,
+    Outcome, RecordMode, TraceContext, VecSink, EFFECT_FORMAT_VERSION,
 };
 
 /// What a confined process may do with a filesystem path.
