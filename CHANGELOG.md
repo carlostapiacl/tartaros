@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.36] — 2026-12-13
+
 ### Changed
 
 - **The interface is written down and versioned** ([`docs/interface.md`](docs/interface.md)):
