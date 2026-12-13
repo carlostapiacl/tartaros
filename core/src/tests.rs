@@ -1047,3 +1047,145 @@ fn handoff_matcher_honours_allow_exempt_and_home() {
     let h = HandoffMatcher::new(&Policy { writable_roots: vec![PathBuf::from("/nx-r/w")], protect_home_handoff: true, ..Default::default() });
     assert!(h.protected(b"/nx-r/w/sub/.bashrc"));
 }
+
+thread_local! {
+    /// Every directory the trust-handoff walk entered on this thread, resolved.
+    pub(crate) static WALKED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A workspace with dependency trees full of handoff names, two of them exempt,
+/// and a scratch root beside it. Returns (base, policy).
+fn pruning_fixture(tag: &str) -> (PathBuf, Policy) {
+    let base = std::env::temp_dir().join(format!("tt-prune-{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    for d in [
+        "ws/.git/hooks",
+        "ws/.git/worktrees/w1",
+        "ws/.claude/commands",
+        "ws/src/a/.vscode",
+        "ws/sub/.git/hooks",
+        "ws/sub/.github/workflows",
+        "ws/node_modules/pkg/.git/hooks",
+        "ws/node_modules/pkg/.github/workflows",
+        "ws/node_modules/pkg/.claude/agents",
+        "ws/node_modules/pkg/node_modules/deep/.husky",
+        "ws/apps/web/node_modules/x/.vscode",
+        "ws/apps/web/src/.idea",
+        "scratch/tmp/.git/hooks",
+        "scratch/.claude",
+    ] {
+        fs::create_dir_all(base.join(d)).unwrap();
+    }
+    fs::write(base.join("ws/node_modules/pkg/.gitattributes"), "").unwrap();
+    fs::write(base.join("ws/apps/web/node_modules/x/.envrc"), "").unwrap();
+    let base = base.canonicalize().unwrap();
+    let ws = base.join("ws");
+    let policy = Policy {
+        writable_roots: vec![ws.clone(), base.join("scratch")],
+        // One exemption spelled through `..`, as a caller may pass it.
+        handoff_exempt: vec![ws.join("node_modules"), ws.join("apps/web/../web/node_modules")],
+        handoff_scratch: vec![base.join("scratch")],
+        ..Default::default()
+    };
+    (base, policy)
+}
+
+/// `trust_handoff_rules` as it was before the walk was pruned: every root walked
+/// whole, and the open directories filtered out afterwards.
+fn unpruned_handoff_rules(p: &Policy) -> Vec<FsRule> {
+    let names = p.handoff_config_names();
+    let mut out = Vec::new();
+    for root in &p.writable_roots {
+        handoff::expand_root(root, &names, p.protect_home_handoff, &[], &mut out);
+    }
+    out.retain(|r| !p.handoff_exempted(&r.path));
+    for a in p.ancestor_handoff_denies() {
+        out.push(handoff::deny(a, true));
+    }
+    handoff::dedup(&mut out);
+    out
+}
+
+#[test]
+fn the_handoff_walk_does_not_enter_exempt_or_scratch_directories() {
+    let (base, p) = pruning_fixture("enter");
+    assert!(p.check_handoff_scratch(None, None).is_ok());
+    WALKED.with(|w| w.borrow_mut().clear());
+    let rules = p.trust_handoff_rules();
+    let walked = WALKED.with(|w| w.borrow().clone());
+    let ws = base.join("ws");
+    for open in [ws.join("node_modules"), ws.join("apps/web/node_modules"), base.join("scratch")] {
+        assert!(!walked.iter().any(|d| d.starts_with(&open)), "the walk entered {}: {walked:?}", open.display());
+    }
+    // What is not exempt is still walked and still protected.
+    assert!(walked.contains(&ws.join("apps/web/src")));
+    assert!(has_deny(&rules, &ws.join("sub/.git/hooks")));
+    assert!(has_deny(&rules, &ws.join("apps/web/src/.idea")));
+
+    // A walk without the open directories does read them: the fixture would
+    // catch a prune that stopped happening.
+    WALKED.with(|w| w.borrow_mut().clear());
+    let _ = unpruned_handoff_rules(&p);
+    let walked = WALKED.with(|w| w.borrow().clone());
+    assert!(walked.iter().any(|d| d.starts_with(ws.join("node_modules/pkg/node_modules"))));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn pruning_the_handoff_walk_leaves_the_rules_unchanged() {
+    let (base, mut p) = pruning_fixture("same");
+    let ws = base.join("ws");
+    for home in [false, true] {
+        p.protect_home_handoff = home;
+        let pruned = p.trust_handoff_rules();
+        assert_eq!(pruned, unpruned_handoff_rules(&p), "protect_home_handoff = {home}");
+        assert!(!pruned.is_empty());
+        assert!(!pruned.iter().any(|r| r.path.starts_with(ws.join("node_modules")) || r.path.starts_with(base.join("scratch"))));
+    }
+    // A root nested in an exempt directory, and no exemption at all, the same.
+    p.writable_roots.push(ws.join("node_modules/pkg"));
+    assert_eq!(p.trust_handoff_rules(), unpruned_handoff_rules(&p));
+    p.handoff_exempt.clear();
+    p.handoff_scratch.clear();
+    assert_eq!(p.trust_handoff_rules(), unpruned_handoff_rules(&p));
+    // And so does what the Linux carve grants from them.
+    let (_, q) = pruning_fixture("same");
+    assert!(q.linux_write_allowlist().contains(&ws.join("node_modules")));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn the_exemption_still_refuses_a_directory_that_holds_a_handoff_surface() {
+    // The prune trusts that an exempt directory holds no surface of the root it
+    // is in; `check_handoff_exempt` is what makes that so, and it is unchanged.
+    let (base, mut p) = pruning_fixture("refuse");
+    let ws = base.join("ws");
+    p.handoff_scratch.clear();
+    p.writable_roots.truncate(1);
+    for bad in [ws.clone(), ws.join(".claude"), ws.join(".git"), ws.join(".git/hooks/x"), ws.join("src/a/.vscode/x")] {
+        p.handoff_exempt = vec![bad.clone()];
+        assert!(p.check_handoff_exempt().is_err(), "{} should be refused", bad.display());
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn the_symlink_scan_skips_exempt_and_scratch_directories() {
+    let (base, mut p) = pruning_fixture("links");
+    let ws = base.join("ws");
+    fs::create_dir_all(base.join("dot/a")).unwrap();
+    std::os::unix::fs::symlink(base.join("dot/a"), ws.join("src/.claude")).unwrap();
+    std::os::unix::fs::symlink(base.join("dot/a"), ws.join("node_modules/pkg/.codex")).unwrap();
+    // More directories in the exempt tree than the budget: before the prune the
+    // scan spent it there and left the workspace unfinished.
+    for i in 0..40 {
+        fs::create_dir_all(ws.join(format!("node_modules/m{i}"))).unwrap();
+    }
+    let (denies, unfinished) = p.symlinked_handoff_denies(30, None);
+    assert!(unfinished.is_empty(), "{unfinished:?}");
+    assert!(denies.iter().any(|d| d.starts_with(base.join("dot/a"))));
+    assert!(!denies.contains(&base.join("dot/a")), "the link in the exempt tree is not read");
+    p.handoff_exempt.clear();
+    assert!(!p.symlinked_handoff_denies(30, None).1.is_empty(), "without the exemption the budget runs out");
+    let _ = fs::remove_dir_all(&base);
+}

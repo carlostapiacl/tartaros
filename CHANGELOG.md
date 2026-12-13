@@ -5,6 +5,23 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Startup no longer reads `--handoff-exempt` and `--handoff-scratch`
+  directories.** The trust-handoff walk went through every writable root whole,
+  dependency trees included, and only then dropped the rules it had found in the
+  exempt ones. It now does not enter them, so a workspace with a large
+  `node_modules`, `vendor` or module cache starts in about the time its own
+  files take. The rules are the same as before; a test compares them with and
+  without the prune. Measured on an SSD, with 60,000 directories in one exempt
+  tree: about 150 s before (mostly resolving the paths of rules that were then
+  dropped), about 5 ms after. A slow disk under load made the old walk run past
+  several minutes. The macOS scan for symlinked handoff directories skips them
+  too, so it no longer spends its budget there and warns that it did not finish.
+  One case changes: a `.git` pointer file or a symlink *inside* an exempt
+  directory is no longer followed to deny what it points at outside it. The
+  agent can rewrite either one there, so that deny held nothing.
+
 ## [0.1.0-alpha.33] — 2026-12-11
 
 ### Added
