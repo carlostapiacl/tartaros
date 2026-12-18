@@ -16,6 +16,8 @@ use tartaros_core::{
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod denials;
+
 pub struct SeatbeltBackend;
 
 impl Backend for SeatbeltBackend {
@@ -98,14 +100,21 @@ impl SeatbeltBackend {
     /// Spawn the confined command without waiting, so collectors can observe its
     /// process tree by pid while it runs (used by the CLI's `--log`).
     pub fn spawn(&self, policy: &Policy, command: &[String]) -> Result<(std::process::Child, TempProfile), RunError> {
+        if command.is_empty() {
+            return Err(RunError { reason: "empty command".into() });
+        }
+        self.spawn_tagged(policy, command, &log_tag(command))
+    }
+
+    /// [`spawn`](Self::spawn) with the run's log tag given: every deny carries it,
+    /// so each kernel denial is attributable in the macOS unified log (consumers
+    /// filter on "_SBX"; `run_observed` reads this run's own).
+    fn spawn_tagged(&self, policy: &Policy, command: &[String], tag: &str) -> Result<(std::process::Child, TempProfile), RunError> {
         self.validate(policy).map_err(|e| RunError { reason: e.reason })?;
         if command.is_empty() {
             return Err(RunError { reason: "empty command".into() });
         }
-        // Tag every deny with a per-run message so each kernel denial is
-        // attributable in the macOS unified log (consumers filter on "_SBX").
-        let tag = log_tag(command);
-        let profile = compile_profile_tagged(policy, Some(&tag));
+        let profile = compile_profile_tagged(policy, Some(tag));
         // Deliver the profile by FILE (`-f`), not `-p <string>` on argv: a profile
         // for a policy with many writable roots can exceed ARG_MAX ("Argument list
         // too long"). The temp file is 0600 and deleted when the returned guard
@@ -192,9 +201,23 @@ impl SeatbeltBackend {
     where
         F: FnOnce(u32) -> Vec<Box<dyn Collector>>,
     {
-        let (child, _prof) = self.spawn(policy, command)?;
+        if command.is_empty() {
+            return Err(RunError { reason: "empty command".into() });
+        }
+        // The run's denials, each with the rule that denied it: `log stream` is
+        // listening before the command starts, so none is missed.
+        let tag = log_tag(command);
+        let denials = denials::DenialCollector::start(&tag, policy);
+        let (child, _prof) = self.spawn_tagged(policy, command, &tag)?;
         let mut cols = make_collectors(child.id());
-        Ok(RunOutcome { exit_code: supervise(child, policy.timeout, &mut cols, sink) })
+        if let Some(d) = denials {
+            cols.push(Box::new(d));
+        }
+        let exit_code = supervise(child, policy.timeout, &mut cols, sink);
+        for c in cols.iter_mut() {
+            c.finish(sink);
+        }
+        Ok(RunOutcome { exit_code })
     }
 }
 

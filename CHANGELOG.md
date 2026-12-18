@@ -5,6 +5,24 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Added
+
+- **macOS: `--log` records each denied read and write, with the rule that denied it.** An
+  agent that gets EPERM can now tell from the log whether the path was outside every
+  writable root, write-denied by a path, a trust-handoff name, or held by the profile's base
+  rules, instead of reporting a policy decision as a broken environment. The events have
+  `outcome` `denied`, `source` `seatbelt/log`, the Seatbelt operation as `action`, and a new
+  optional field, `reason` (`tartaros.reason` in otlp), with what `tartaros why` answers for
+  that path. They come from Seatbelt's own report in the unified log: every deny already
+  carried a per-run tag, and the run now reads it with `log stream` started before the
+  command. Before the command and after it, tartaros makes a denial of its own with the same
+  tag and waits for it to come back through the kernel's report queue: `log stream` says it is
+  filtering before it delivers, and on a CI runner the first denials of a run were lost
+  without this. If a mark does not come back within 5 s, stderr says so. Measured on macOS 15:
+  2600 of 2600 distinct denials delivered, 40 of 40 runs with their denial, 0.05–0.25 s
+  added to a run with `--log`. Each path and operation once a run, at most 2000 (then a count).
+  The effect schema stays at v1: `reason` is a new optional field.
+
 ### Fixed
 
 - **`tartaros setup apparmor` gives the right reason for refusing an npm install.** It

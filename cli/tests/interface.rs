@@ -395,3 +395,139 @@ fn effect_log_lines_follow_their_schema() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// macOS: a write the profile denies is in `--log`, with the rule that denied it, and the
+/// line follows the effect schema. An agent that got EPERM can tell "outside the writable
+/// roots" from "write-denied" from "trust-handoff" without guessing.
+#[test]
+#[cfg(target_os = "macos")]
+fn denied_writes_are_logged_with_their_rule() {
+    let dir = tmp("denied").canonicalize().unwrap();
+    let work = dir.join("w");
+    std::fs::create_dir_all(work.join("docs")).unwrap();
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    let log = dir.join("effects.jsonl");
+    let script = format!(
+        "echo a > {d}/outside.txt; echo b > {w}/docs/RUTAS.md; echo c > {w}/.git/config; true",
+        d = dir.display(),
+        w = work.display()
+    );
+    let out = Command::new(BIN)
+        .args(["run", "--write"])
+        .arg(&work)
+        .arg("--write-deny")
+        .arg(work.join("docs"))
+        .arg("--log")
+        .arg(&log)
+        .args(["--", "/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let s = schema("effect");
+    let denied: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &serde_json::Value| v["source"] == "seatbelt/log")
+        .collect();
+    for v in &denied {
+        assert_valid(&s, v);
+        assert_described(&s, v, "");
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let reason = |end: &str| {
+        denied
+            .iter()
+            .find(|v| v["target"].as_str().unwrap().ends_with(end))
+            .unwrap_or_else(|| panic!("no denial for {end} in:\n{text}\ntartaros stderr:\n{stderr}\n{}\n{}", seatbelt_report_probe(&dir), raw_reports_of_a_run(&work, &dir)))["reason"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(reason("/outside.txt"), "outside every writable root");
+    assert!(reason("/docs/RUTAS.md").starts_with("write-denied by "));
+    assert!(reason("/.git/config").starts_with("trust-handoff: .git/config"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Whether this host reports Seatbelt denials to `log stream` at all, without tartaros:
+/// printed when the test above finds none, to tell a host that does not report them
+/// from a bug in tartaros.
+#[cfg(target_os = "macos")]
+fn seatbelt_report_probe(dir: &std::path::Path) -> String {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let tag = "CMD64_cHJvYmU=_END__probe0000_SBX";
+    let prof = dir.join("probe.sb");
+    std::fs::create_dir_all(dir.join("locked")).unwrap();
+    std::fs::write(&prof, format!("(version 1)\n(allow default)\n(deny file-write* (subpath \"{}\") (with message \"{tag}\"))\n", dir.join("locked").display())).unwrap();
+    let mut log = Command::new("/usr/bin/log")
+        .args(["stream", "--style", "ndjson", "--predicate", &format!("eventMessage ENDSWITH \"{tag}\"")])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(log.stdout.take().unwrap());
+    let mut first = String::new();
+    let _ = out.read_line(&mut first);
+    let sb = Command::new("/usr/bin/sandbox-exec")
+        .arg("-f")
+        .arg(&prof)
+        .args(["/bin/sh", "-c", &format!("echo x > {}/locked/x", dir.display())])
+        .output()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = log.kill();
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut out, &mut rest);
+    let mut err = String::new();
+    let _ = std::io::Read::read_to_string(&mut log.stderr.take().unwrap(), &mut err);
+    format!(
+        "probe: log stream first line {first:?}; sandbox-exec stderr {:?}; then {} bytes: {rest:?}; log stderr {err:?}; sw_vers {:?}; whoami {:?}",
+        String::from_utf8_lossy(&sb.stderr),
+        rest.len(),
+        String::from_utf8_lossy(&Command::new("sw_vers").output().unwrap().stdout),
+        String::from_utf8_lossy(&Command::new("id").output().unwrap().stdout),
+    )
+}
+
+/// Every Seatbelt report while tartaros runs the same kind of denied write, unfiltered
+/// by tag, as the kernel wrote it: printed when the test above finds none.
+#[cfg(target_os = "macos")]
+fn raw_reports_of_a_run(work: &std::path::Path, dir: &std::path::Path) -> String {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut log = Command::new("/usr/bin/log")
+        .args(["stream", "--style", "ndjson", "--predicate", "senderImagePath ENDSWITH \"Sandbox\""])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(log.stdout.take().unwrap());
+    let mut first = String::new();
+    let _ = out.read_line(&mut first);
+    let target = dir.join("again.txt");
+    let run = Command::new(BIN)
+        .args(["run", "--write"])
+        .arg(work)
+        .arg("--log")
+        .arg(dir.join("again.jsonl"))
+        .args(["--", "/bin/sh", "-c", &format!("echo a > {}", target.display())])
+        .output()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = log.kill();
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut out, &mut rest);
+    let msgs: Vec<String> = rest
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v["eventMessage"].as_str().map(str::to_string))
+        .filter(|m| m.contains("again.txt"))
+        .collect();
+    format!(
+        "raw: {} Sandbox reports in all, for again.txt: {msgs:?}; that run's log: {:?}; stderr: {:?}",
+        rest.lines().count(),
+        std::fs::read_to_string(dir.join("again.jsonl")).unwrap_or_default(),
+        String::from_utf8_lossy(&run.stderr)
+    )
+}

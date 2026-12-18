@@ -6,9 +6,9 @@
 //! the declared roots).
 //!
 //! Honest scope: this OBSERVES opened write fds, so it records writes the policy
-//! ALLOWED. A write the policy *denies* (outside the roots, or to a trust-handoff
-//! path) is blocked by enforcement before the fd ever opens, so it is enforced,
-//! not logged — the effect log is observation, never the enforcement boundary.
+//! ALLOWED. A write the policy *denies* is blocked before the fd ever opens; on
+//! macOS the backend's own collector logs it from Seatbelt's report, with the
+//! rule that denied it. The effect log is observation, never the enforcement boundary.
 //! Like the other collectors it samples the process tree, so a very short-lived
 //! write between polls can be missed.
 

@@ -14,6 +14,7 @@
     "target": { "type": "string" },
     "direction": { "enum": ["within", "outside", "unknown"] },
     "outcome": { "enum": ["attempted", "allowed", "denied"] },
-    "source": { "type": "string", "description": "The collector that saw it, such as net/proc or seatbelt-log." }
+    "source": { "type": "string", "description": "The collector that saw it, such as net/proc or seatbelt/log." },
+    "reason": { "type": "string", "description": "Optional. The rule that decided it, when the collector can tell: for a denial, the part of the policy that denied it (what `tartaros why` answers), such as \"outside every writable root\" or \"trust-handoff: .git/config is protected at any depth under /w\"." }
   }
 }
