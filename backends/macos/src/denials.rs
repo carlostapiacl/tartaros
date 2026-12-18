@@ -28,10 +28,9 @@ const WATCH: &str = r#"p=$1; shift; "$@" & l=$!; while kill -0 "$p" 2>/dev/null 
 
 /// How long `log stream` has to say it is filtering before the run starts without it.
 const READY: Duration = Duration::from_secs(3);
-/// After the run, denials still on their way: stop after this long without one…
-const QUIET: Duration = Duration::from_millis(150);
-/// …or after this long in all.
-const DRAIN_MAX: Duration = Duration::from_secs(1);
+/// After the run, how long to wait for the end-of-run mark (see `finish`) before
+/// giving up on denials still on their way.
+const DRAIN_MAX: Duration = Duration::from_secs(5);
 /// At most this many distinct denials a run: a tool that probes thousands of paths
 /// must not fill the disk. The last event says how many were left out.
 const MAX_EVENTS: usize = 2000;
@@ -42,6 +41,9 @@ pub(crate) struct DenialCollector {
     policy: Policy,
     seen: HashSet<(String, String)>,
     dropped: usize,
+    /// Written to the unified log after the run, with the run's tag: once `log
+    /// stream` delivers it, every denial reported before it has been delivered.
+    end_mark: String,
 }
 
 impl DenialCollector {
@@ -85,31 +87,24 @@ impl DenialCollector {
                 return None;
             }
         }
-        Some(DenialCollector { log, lines: rx, policy: policy.clone(), seen: HashSet::new(), dropped: 0 })
+        let end_mark = format!("tartaros: end of run {tag}");
+        Some(DenialCollector { log, lines: rx, policy: policy.clone(), seen: HashSet::new(), dropped: 0, end_mark })
     }
 
-    fn handle(&mut self, line: &str, sink: &mut dyn EffectSink) {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
-        let Some(msg) = v.get("eventMessage").and_then(|m| m.as_str()) else { return };
-        let Some((op, path)) = parse_denial(msg) else { return };
+    /// Emit the denial in `line`, if it is one; true if it is the end-of-run mark.
+    fn handle(&mut self, line: &str, sink: &mut dyn EffectSink) -> bool {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
+        let Some(msg) = v.get("eventMessage").and_then(|m| m.as_str()) else { return false };
+        if msg == self.end_mark {
+            return true;
+        }
+        let Some((op, path)) = parse_denial(msg) else { return false };
         if self.seen.len() >= MAX_EVENTS {
             self.dropped += 1;
-            return;
+        } else if self.seen.insert((op.to_string(), path.to_string())) {
+            sink.emit(&denial_event(&self.policy, op, path));
         }
-        if !self.seen.insert((op.to_string(), path.to_string())) {
-            return;
-        }
-        sink.emit(&denial_event(&self.policy, op, path));
-    }
-
-    fn take(&mut self, wait: Duration, sink: &mut dyn EffectSink) -> bool {
-        match self.lines.recv_timeout(wait) {
-            Ok(line) => {
-                self.handle(&line, sink);
-                true
-            }
-            Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => false,
-        }
+        false
     }
 }
 
@@ -124,9 +119,25 @@ impl Collector for DenialCollector {
         }
     }
 
+    /// The kernel's reports reach `log stream` a moment after the denial, on a busy
+    /// host more than a moment (a CI runner: past 150 ms). So the run writes its own
+    /// mark, tagged like the denials, and reads until the mark comes back: what was
+    /// reported before it has come too. On a quiet Mac that takes a few ms.
     fn finish(&mut self, sink: &mut dyn EffectSink) {
+        if let Ok(mark) = std::ffi::CString::new(self.end_mark.as_str()) {
+            unsafe { libc::syslog(libc::LOG_NOTICE, c"%s".as_ptr(), mark.as_ptr()) };
+        }
         let start = Instant::now();
-        while start.elapsed() < DRAIN_MAX && self.take(QUIET, sink) {}
+        while let Some(left) = DRAIN_MAX.checked_sub(start.elapsed()) {
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    if self.handle(&line, sink) {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
         if self.dropped > 0 {
             let note = format!("{} more distinct denials not logged (at most {MAX_EVENTS} a run)", self.dropped);
             sink.emit(&EffectEvent::now(self.policy.role.clone(), Axis::File, "denied-not-logged", "", Direction::Unknown, Outcome::Denied, "seatbelt/log").with_reason(note));
