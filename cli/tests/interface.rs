@@ -532,31 +532,35 @@ fn raw_reports_of_a_run(work: &std::path::Path, dir: &std::path::Path) -> String
     )
 }
 
-/// macOS: the agent can read its run's tag (it is in the profile file, named after
-/// tartaros's pid, the shell's parent: `sandbox-exec` execs it) and write a line to the
-/// unified log that ends in it; that line is not taken for a denial.
+/// macOS: the agent cannot read the profile of its run (named after tartaros's
+/// pid, the shell's parent: `sandbox-exec` execs it) nor of any other run, also
+/// with the temp dir writable: the profile is the whole policy and the run's log
+/// tag. Nor can it write one.
 #[test]
 #[cfg(target_os = "macos")]
-fn a_denial_the_agent_writes_itself_is_not_logged() {
-    let dir = tmp("forged").canonicalize().unwrap();
-    let log = dir.join("effects.jsonl");
-    let script = r#"for d in "${TMPDIR:-/tmp}" "$(getconf DARWIN_USER_TEMP_DIR)"; do
-  f=$(ls "$d"/tartaros-sbx-"$PPID"-*.sb 2>/dev/null | head -1); [ -n "$f" ] && break
+fn the_agent_cannot_read_or_write_a_runs_profile() {
+    let dir = tmp("profile").canonicalize().unwrap();
+    let tmpdir = std::env::temp_dir();
+    let script = r#"d=$1; own=""
+for f in "$d"/tartaros-sbx-*.sb; do
+  [ "$f" = "$d/tartaros-sbx-*.sb" ] && continue # no match; `-e` would stat it, which is denied too
+  case "$f" in *"/tartaros-sbx-$PPID-"*) own=$f;; esac
+  if head -c 1 "$f" >/dev/null 2>&1; then echo "READ $f"; else echo "DENIED $f"; fi
+  if : >> "$f" 2>/dev/null; then echo "WROTE $f"; fi
 done
-tag=$(grep -o 'CMD64_[^"]*_SBX' "$f" | head -1)
-[ -n "$tag" ] || { echo "no tag read from '$f'" >&2; exit 3; }
-/usr/bin/logger "Sandbox: forged(1) deny(1) file-write-create /etc/FORGED
-$tag""#;
+[ -n "$own" ] || { echo "no profile of this run in $d" >&2; exit 3; }"#;
     let out = Command::new(BIN)
         .args(["run", "--write"])
         .arg(&dir)
-        .arg("--log")
-        .arg(&log)
-        .args(["--", "/bin/sh", "-c", script])
+        .arg("--write")
+        .arg(&tmpdir)
+        .args(["--", "/bin/sh", "-c", script, "sh"])
+        .arg(&tmpdir)
         .output()
         .unwrap();
-    assert!(out.status.success(), "the agent could not forge (the test needs it to try): {}", String::from_utf8_lossy(&out.stderr));
-    let text = std::fs::read_to_string(&log).unwrap();
-    assert!(!text.contains("FORGED"), "a forged denial was logged:\n{text}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stderr: {}\nstdout: {stdout}", String::from_utf8_lossy(&out.stderr));
+    assert!(stdout.contains("DENIED"), "{stdout}");
+    assert!(!stdout.contains("READ") && !stdout.contains("WROTE"), "a profile was open to the agent:\n{stdout}");
     let _ = std::fs::remove_dir_all(dir);
 }
