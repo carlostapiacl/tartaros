@@ -132,7 +132,13 @@ in 0.1.0-alpha.23. Programs that read preferences starting on macOS shipped in
 0.1.0-alpha.26. Listening ports (`--listen`), AF_UNIX denied by default on Linux and goose's
 project surfaces in the trust-handoff set shipped in 0.1.0-alpha.27. Git over SSH through the egress
 broker and credential locations unreadable in every profile shipped in 0.1.0-alpha.28. The trust-handoff
-guard for absent names at any depth and domain egress scoped without root (NET-01) shipped in 0.1.0-alpha.30. The details are in the [changelog](CHANGELOG.md).
+guard for absent names at any depth and domain egress scoped without root (NET-01) shipped in 0.1.0-alpha.30. The guard on aarch64 renames, `.git/commondir` as a trust-handoff name
+and `git init` inside a writable root shipped in 0.1.0-alpha.32. Each write deny listed under
+`confinement.readonly` in `explain --json` shipped in 0.1.0-alpha.33. A startup that no longer reads exempt
+and scratch directories shipped in 0.1.0-alpha.34, and a trust-handoff walk that makes rules only for what
+exists, so a large workspace starts in seconds instead of minutes, in 0.1.0-alpha.35. The written, versioned
+interface ([`docs/interface.md`](docs/interface.md)), with its JSON Schemas and the exit codes of `env` and
+`timeout`, shipped in 0.1.0-alpha.36. The details are in the [changelog](CHANGELOG.md).
 
 ## How to help
 

@@ -5,6 +5,15 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **`tartaros setup apparmor` gives the right reason for refusing an npm install.** It
+  said the path was "not a plain absolute path AppArmor can name", because of the `@` in
+  `@carlostapiacl`, when the reason that matters is that a user other than root can replace
+  the binary. Who can change it is now checked first, and a name AppArmor cannot take
+  plainly is reported with the character that gets in the way. The fix it prints (a copy
+  only root can change) is unchanged.
+
 ## [0.1.0-alpha.36] — 2026-12-13
 
 ### Changed
