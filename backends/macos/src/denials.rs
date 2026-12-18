@@ -26,8 +26,11 @@ use tartaros_core::{Axis, Collector, Direction, EffectEvent, EffectSink, Outcome
 /// SIGKILLed launcher skips `Drop`).
 const WATCH: &str = r#"p=$1; shift; "$@" & l=$!; while kill -0 "$p" 2>/dev/null && kill -0 "$l" 2>/dev/null; do sleep 1; done; kill "$l" 2>/dev/null"#;
 
-/// How long `log stream` has to say it is filtering before the run starts without it.
-const READY: Duration = Duration::from_secs(3);
+/// How long `log stream` has to deliver the start-of-run denial before the run starts
+/// without it.
+const READY: Duration = Duration::from_secs(5);
+/// How often a new start-of-run denial goes while waiting for one to come back.
+const RESEND: Duration = Duration::from_millis(250);
 /// After the run, how long to wait for the end-of-run mark (see `finish`) before
 /// giving up on denials still on their way.
 const DRAIN_MAX: Duration = Duration::from_secs(5);
@@ -79,18 +82,40 @@ impl DenialCollector {
                 }
             }
         });
-        // The first line is `Filtering the log data using …`: from then on it delivers.
-        match rx.recv_timeout(READY) {
-            Ok(_) => {}
-            Err(_) => {
-                kill_group(&mut log);
-                eprintln!("tartaros: --log: log stream did not start; the log will not have Seatbelt denials");
-                return None;
+        // `log stream` prints `Filtering the log data using …` before it is subscribed:
+        // on a CI runner the denials of the first second after it were never
+        // delivered. So a denial of our own, tagged like the agent's, has to come
+        // back before the command starts.
+        // One emitted before the subscription is live is lost for good, so a fresh
+        // one goes every 250 ms until one comes back.
+        let mut marks: Vec<String> = Vec::new();
+        let started = Instant::now();
+        let ready = 'wait: loop {
+            if started.elapsed() >= READY {
+                break false;
             }
+            let mark = mark_name("start");
+            mark_denial(tag, &mark);
+            marks.push(mark);
+            let sent = Instant::now();
+            while sent.elapsed() < RESEND {
+                match rx.recv_timeout(RESEND.saturating_sub(sent.elapsed())) {
+                    Ok(line) => {
+                        if mark_in(&line).is_some_and(|m| marks.contains(&m)) {
+                            break 'wait true;
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => break,
+                    Err(RecvTimeoutError::Disconnected) => break 'wait false,
+                }
+            }
+        };
+        if !ready {
+            kill_group(&mut log);
+            eprintln!("tartaros: --log: log stream did not deliver within {} s; the log will not have Seatbelt denials", READY.as_secs());
+            return None;
         }
-        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let end_mark = format!("tartaros-end-of-run-{}-{nanos}", std::process::id());
-        Some(DenialCollector { log, lines: rx, policy: policy.clone(), seen: HashSet::new(), dropped: 0, tag: tag.to_string(), end_mark })
+        Some(DenialCollector { log, lines: rx, policy: policy.clone(), seen: HashSet::new(), dropped: 0, tag: tag.to_string(), end_mark: mark_name("end") })
     }
 
     /// Emit the denial in `line`, if it is one; true if it is the end-of-run mark.
@@ -128,7 +153,7 @@ impl Collector for DenialCollector {
     /// was reported before it has come too. A mark written with syslog() does not
     /// do: on a CI runner it came back before the kernel's reports.
     fn finish(&mut self, sink: &mut dyn EffectSink) {
-        self.end_of_run_denial();
+        mark_denial(&self.tag, &self.end_mark);
         let start = Instant::now();
         let missing = loop {
             let Some(left) = DRAIN_MAX.checked_sub(start.elapsed()) else {
@@ -160,25 +185,36 @@ impl Collector for DenialCollector {
     }
 }
 
-impl DenialCollector {
-    /// `touch` a path in the temp directory under a profile that denies that path
-    /// alone, with the run's tag: the kernel reports it, and nothing is created.
-    fn end_of_run_denial(&self) {
-        let dir = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
-        let path = dir.join(&self.end_mark);
-        let profile = format!(
-            "(version 1)\n(allow default)\n(deny file-write* (literal {}) (with message \"{}\"))\n",
-            sbpl_string(&path.to_string_lossy()),
-            self.tag
-        );
-        let _ = Command::new("/usr/bin/sandbox-exec")
-            .args(["-p", &profile, "/usr/bin/touch"])
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
+/// A file name no other path has: `tartaros-<what>-of-run-<pid>-<ns>`.
+fn mark_name(what: &str) -> String {
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("tartaros-{what}-of-run-{}-{nanos}", std::process::id())
+}
+
+/// `touch` a path named `name` in the temp directory under a profile that denies that
+/// path alone, with the run's tag: the kernel reports it, through the same queue as
+/// the agent's denials, and nothing is created.
+fn mark_denial(tag: &str, name: &str) {
+    let dir = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+    let path = dir.join(name);
+    let profile = format!(
+        "(version 1)\n(allow default)\n(deny file-write* (literal {}) (with message \"{tag}\"))\n",
+        sbpl_string(&path.to_string_lossy())
+    );
+    let _ = Command::new("/usr/bin/sandbox-exec")
+        .args(["-p", &profile, "/usr/bin/touch"])
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// The file name of the denied path in a `log stream` line, if the line is a denial.
+fn mark_in(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let (_, path) = parse_denial(v.get("eventMessage")?.as_str()?)?;
+    path.rsplit('/').next().map(str::to_string)
 }
 
 /// An SBPL string literal.

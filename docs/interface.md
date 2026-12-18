@@ -166,10 +166,11 @@ profile denied is logged (`source` `seatbelt/log`, `action` the Seatbelt operati
 `file-write-create`) with the reason `tartaros why` would give: `outside every writable root`,
 `write-denied by PATH`, `trust-handoff: NAME is protected at any depth under ROOT`, or the
 profile's base rules when no rule of the policy names the path. Each path and operation once a
-run, at most 2000 a run (then one `denied-not-logged` event with the count). At the end of the
-run tartaros makes one more denial of its own, with the same tag, and waits until it comes back
-through the log, so the agent's have come too: under 0.1 s on a quiet Mac, longer on a busy host,
-at most 5 s (then a note on stderr that some may be missing).
+run, at most 2000 a run (then one `denied-not-logged` event with the count). Before the command
+starts, and again after it ends, tartaros makes a denial of its own with the same tag and waits
+until it comes back through the log: the first proves the log is delivering (`log stream` says
+it is before it is), the second that the agent's have come. Together about 0.05–0.25 s on a Mac,
+at most 5 s each; past that, stderr says the denials are missing or may be.
 
 With `--log --log-format otlp` each line is an OpenTelemetry `ExportLogsServiceRequest` (the
 Collector file exporter's shape): the time as `timeUnixNano`, the event name `effect.<axis>`, the
