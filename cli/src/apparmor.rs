@@ -48,16 +48,17 @@ fn apparmor_profile(bin: &std::path::Path) -> String {
     )
 }
 
-/// Why `bin` must not get the profile, if it must not: a path AppArmor cannot
-/// name plainly, or one that anyone but root can change. Granting user
-/// namespaces to a binary its user can replace would lift the host's
-/// restriction for that user, which is what it is there to prevent.
+/// Why `bin` must not get the profile, if it must not: one that anyone but root
+/// can change, or a path AppArmor cannot name plainly. Granting user namespaces
+/// to a binary its user can replace would lift the host's restriction for that
+/// user, which is what it is there to prevent. Who can change it is checked
+/// first: it is the reason that matters, and an npm install in a user's prefix
+/// fails both (`@carlostapiacl` in the path).
 #[cfg(any(target_os = "linux", test))]
 fn apparmor_unsafe_path(bin: &std::path::Path, meta: impl Fn(&std::path::Path) -> std::io::Result<(u32, u32)>) -> Option<String> {
-    let plain = bin.to_str().is_some_and(|s| s.starts_with('/') && s.chars().all(|c| c.is_ascii_alphanumeric() || "/._+-".contains(c)));
-    if !plain {
-        return Some(format!("{} is not a plain absolute path AppArmor can name", bin.display()));
-    }
+    let Some(s) = bin.to_str().filter(|s| s.starts_with('/')) else {
+        return Some(format!("{} is not an absolute path", bin.display()));
+    };
     let mut p = Some(bin);
     while let Some(cur) = p {
         match meta(cur) {
@@ -66,6 +67,9 @@ fn apparmor_unsafe_path(bin: &std::path::Path, meta: impl Fn(&std::path::Path) -
             Err(e) => return Some(format!("{}: {e}", cur.display())),
         }
         p = cur.parent();
+    }
+    if let Some(c) = s.chars().find(|c| !(c.is_ascii_alphanumeric() || "/._+-".contains(*c))) {
+        return Some(format!("{s} has `{c}` in it, which an AppArmor profile cannot name without quoting or reads as a pattern"));
     }
     None
 }
@@ -171,10 +175,16 @@ mod apparmor_tests {
         assert!(apparmor_unsafe_path(Path::new("/opt/t/tartaros"), group).is_some());
         let tmp = |p: &Path| Ok((0, if p == Path::new("/tmp") { 0o1777 } else { 0o755 }));
         assert!(apparmor_unsafe_path(Path::new("/tmp/tartaros"), tmp).is_some());
-        // Names AppArmor would need quoted or would read as a pattern.
-        for odd in ["/opt/my tools/tartaros", "/opt/t*/tartaros", "relative/tartaros"] {
-            assert!(apparmor_unsafe_path(Path::new(odd), root).is_some(), "{odd}");
+        // Names AppArmor would need quoted or would read as a pattern: the message names the character.
+        for (odd, c) in [("/opt/my tools/tartaros", "` `"), ("/opt/t*/tartaros", "`*`"), ("/usr/lib/node_modules/@carlostapiacl/tartaros", "`@`")] {
+            let why = apparmor_unsafe_path(Path::new(odd), root).expect(odd);
+            assert!(why.contains(c), "{why}");
         }
+        assert!(apparmor_unsafe_path(Path::new("relative/tartaros"), root).unwrap().contains("not an absolute path"));
+        // An npm install in a user's prefix: who can change it is the reason given, not the `@`.
+        let npm = "/home/u/.npm-global/lib/node_modules/@carlostapiacl/tartaros-linux-x64/bin/tartaros";
+        let why = apparmor_unsafe_path(Path::new(npm), home).unwrap();
+        assert!(why.contains("can be changed by a user other than root") && !why.contains("has `@`"), "{why}");
     }
 
     #[test]
