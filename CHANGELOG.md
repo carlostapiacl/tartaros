@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.37] — 2026-12-18
+
 ### Added
 
 - **macOS: `--log` records each denied read and write, with the rule that denied it.** An
