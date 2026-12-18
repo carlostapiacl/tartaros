@@ -532,15 +532,16 @@ fn raw_reports_of_a_run(work: &std::path::Path, dir: &std::path::Path) -> String
     )
 }
 
-/// macOS: the agent can read its run's tag (it is in the profile file) and write a line
-/// to the unified log that ends in it; that line is not taken for a denial.
+/// macOS: the agent can read its run's tag (it is in the profile file, named after
+/// tartaros's pid, the shell's parent: `sandbox-exec` execs it) and write a line to the
+/// unified log that ends in it; that line is not taken for a denial.
 #[test]
 #[cfg(target_os = "macos")]
 fn a_denial_the_agent_writes_itself_is_not_logged() {
     let dir = tmp("forged").canonicalize().unwrap();
     let log = dir.join("effects.jsonl");
     let script = r#"for d in "${TMPDIR:-/tmp}" "$(getconf DARWIN_USER_TEMP_DIR)"; do
-  f=$(ls -t "$d"/tartaros-sbx-*.sb 2>/dev/null | head -1); [ -n "$f" ] && break
+  f=$(ls "$d"/tartaros-sbx-"$PPID"-*.sb 2>/dev/null | head -1); [ -n "$f" ] && break
 done
 tag=$(grep -o 'CMD64_[^"]*_SBX' "$f" | head -1)
 [ -n "$tag" ] || { echo "no tag read from '$f'" >&2; exit 3; }
