@@ -109,11 +109,9 @@ impl SeatbeltBackend {
     /// [`spawn`](Self::spawn) with the run's log tag given: every deny carries it,
     /// so each kernel denial is attributable in the macOS unified log (consumers
     /// filter on "_SBX"; `run_observed` reads this run's own).
+    /// The callers have refused an empty command.
     fn spawn_tagged(&self, policy: &Policy, command: &[String], tag: &str) -> Result<(std::process::Child, TempProfile), RunError> {
         self.validate(policy).map_err(|e| RunError { reason: e.reason })?;
-        if command.is_empty() {
-            return Err(RunError { reason: "empty command".into() });
-        }
         let profile = compile_profile_tagged(policy, Some(tag));
         // Deliver the profile by FILE (`-f`), not `-p <string>` on argv: a profile
         // for a policy with many writable roots can exceed ARG_MAX ("Argument list

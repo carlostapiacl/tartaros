@@ -37,6 +37,9 @@ const DRAIN_MAX: Duration = Duration::from_secs(5);
 /// At most this many distinct denials a run: a tool that probes thousands of paths
 /// must not fill the disk. The last event says how many were left out.
 const MAX_EVENTS: usize = 2000;
+/// Distinct denials remembered, to count the ones past `MAX_EVENTS` once each; past
+/// this many every report counts, so the count says "at least".
+const MAX_SEEN: usize = 100_000;
 
 pub(crate) struct DenialCollector {
     log: Child,
@@ -44,6 +47,9 @@ pub(crate) struct DenialCollector {
     policy: Policy,
     seen: HashSet<(String, String)>,
     dropped: usize,
+    /// The start-of-run denials (see `start`): one sent before the first came back
+    /// may still arrive during the run, and is not the agent's.
+    start_marks: Vec<String>,
     /// The run's tag, for the end-of-run denial (see `finish`).
     tag: String,
     /// The file name of that denial's path: no other path has it.
@@ -59,7 +65,9 @@ impl DenialCollector {
             .args(["-c", WATCH, "sh"])
             .arg(std::process::id().to_string())
             .args(["/usr/bin/log", "stream", "--style", "ndjson", "--predicate"])
-            .arg(format!("eventMessage ENDSWITH \"{tag}\""))
+            // Only the kernel's reports: the agent can read the tag (it is in the
+            // profile file) and write a line that ends in it, but not as pid 0.
+            .arg(format!("processID == 0 AND eventMessage ENDSWITH \"{tag}\""))
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -115,22 +123,36 @@ impl DenialCollector {
             eprintln!("tartaros: --log: log stream did not deliver within {} s; the log will not have Seatbelt denials", READY.as_secs());
             return None;
         }
-        Some(DenialCollector { log, lines: rx, policy: policy.clone(), seen: HashSet::new(), dropped: 0, tag: tag.to_string(), end_mark: mark_name("end") })
+        Some(DenialCollector {
+            log,
+            lines: rx,
+            policy: policy.clone(),
+            seen: HashSet::new(),
+            dropped: 0,
+            start_marks: marks,
+            tag: tag.to_string(),
+            end_mark: mark_name("end"),
+        })
     }
 
     /// Emit the denial in `line`, if it is one; true if it is the end-of-run mark.
     fn handle(&mut self, line: &str, sink: &mut dyn EffectSink) -> bool {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
-        let Some(msg) = v.get("eventMessage").and_then(|m| m.as_str()) else { return false };
-        let Some((op, path)) = parse_denial(msg) else { return false };
-        if path.rsplit('/').next() == Some(self.end_mark.as_str()) {
+        let Some((op, path)) = kernel_denial(line) else { return false };
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if name == self.end_mark {
             return true;
         }
-        if self.seen.len() >= MAX_EVENTS {
-            self.dropped += 1;
-        } else if self.seen.insert((op.to_string(), path.to_string())) {
-            sink.emit(&denial_event(&self.policy, op, path));
+        if self.start_marks.iter().any(|m| m == name) {
+            return false;
         }
+        if self.seen.len() < MAX_SEEN && !self.seen.insert((op.clone(), path.clone())) {
+            return false;
+        }
+        if self.seen.len() > MAX_EVENTS {
+            self.dropped += 1;
+            return false;
+        }
+        sink.emit(&denial_event(&self.policy, &op, &path));
         false
     }
 }
@@ -178,7 +200,8 @@ impl Collector for DenialCollector {
             eprintln!("tartaros: --log: Seatbelt denials may be missing from the log: {why}");
         }
         if self.dropped > 0 {
-            let note = format!("{} more distinct denials not logged (at most {MAX_EVENTS} a run)", self.dropped);
+            let at_least = if self.seen.len() >= MAX_SEEN { "at least " } else { "" };
+            let note = format!("{at_least}{} more distinct denials not logged (at most {MAX_EVENTS} a run)", self.dropped);
             sink.emit(&EffectEvent::now(self.policy.role.clone(), Axis::File, "denied-not-logged", "", Direction::Unknown, Outcome::Denied, "seatbelt/log").with_reason(note));
             self.dropped = 0;
         }
@@ -212,9 +235,20 @@ fn mark_denial(tag: &str, name: &str) {
 
 /// The file name of the denied path in a `log stream` line, if the line is a denial.
 fn mark_in(line: &str) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_str(line).ok()?;
-    let (_, path) = parse_denial(v.get("eventMessage")?.as_str()?)?;
+    let (_, path) = kernel_denial(line)?;
     path.rsplit('/').next().map(str::to_string)
+}
+
+/// The operation and path of a `log stream` line that is the kernel's report of a
+/// file denial. Lines from any other process are dropped here too, not only by the
+/// predicate.
+fn kernel_denial(line: &str) -> Option<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    if v.get("processID")?.as_u64()? != 0 {
+        return None;
+    }
+    let (op, path) = parse_denial(v.get("eventMessage")?.as_str()?)?;
+    Some((op.to_string(), path.to_string()))
 }
 
 /// An SBPL string literal.
@@ -250,6 +284,8 @@ pub(crate) fn parse_denial(msg: &str) -> Option<(&str, &str)> {
 /// the policy names comes from the profile's own base (`deny default`).
 pub(crate) fn denial_event(policy: &Policy, op: &str, path: &str) -> EffectEvent {
     let write = !op.starts_with("file-read");
+    // On macOS a `**` pattern is a glob deny (a regex), never an any-depth walk, so
+    // `why` reads no tree here.
     let (allowed, why) = policy.why(Path::new(path), write, &|_| true);
     let reason = if allowed {
         format!("denied by the Seatbelt profile's base rules; no policy rule names {path}")
@@ -282,6 +318,61 @@ mod tests {
         ] {
             assert_eq!(parse_denial(other), None, "{other}");
         }
+    }
+
+    /// A collector fed lines by hand: its `log` is a process that has already ended.
+    fn by_hand(policy: Policy, start_marks: &[&str]) -> DenialCollector {
+        let (_tx, rx) = channel();
+        DenialCollector {
+            log: Command::new("/usr/bin/true").spawn().unwrap(),
+            lines: rx,
+            policy,
+            seen: HashSet::new(),
+            dropped: 0,
+            start_marks: start_marks.iter().map(|m| m.to_string()).collect(),
+            tag: "T".into(),
+            end_mark: "tartaros-end-of-run-1-2".into(),
+        }
+    }
+
+    fn line(pid: u32, path: &str) -> String {
+        serde_json::json!({ "processID": pid, "eventMessage": format!("Sandbox: sh(9) deny(1) file-write-create {path}\nT") }).to_string()
+    }
+
+    #[derive(Default)]
+    struct Got(Vec<EffectEvent>);
+    impl EffectSink for Got {
+        fn emit(&mut self, e: &EffectEvent) {
+            self.0.push(e.clone());
+        }
+    }
+
+    #[test]
+    fn only_the_kernel_reports_count_and_the_marks_are_not_the_agents() {
+        let mut c = by_hand(Policy::default(), &["tartaros-start-of-run-1-1"]);
+        let mut got = Got::default();
+        // A line the agent wrote with the tag, from its own pid: not a denial.
+        assert!(!c.handle(&line(4321, "/etc/forged"), &mut got));
+        // A start mark that arrives during the run: not the agent's.
+        assert!(!c.handle(&line(0, "/tmp/tartaros-start-of-run-1-1"), &mut got));
+        assert!(!c.handle(&line(0, "/etc/real"), &mut got));
+        // The end mark ends the drain, and is not an event either.
+        assert!(c.handle(&line(0, "/tmp/tartaros-end-of-run-1-2"), &mut got));
+        let targets: Vec<&str> = got.0.iter().map(|e| e.target.as_str()).collect();
+        assert_eq!(targets, ["/etc/real"]);
+    }
+
+    #[test]
+    fn past_the_cap_only_new_paths_are_counted() {
+        let mut c = by_hand(Policy::default(), &[]);
+        let mut got = Got::default();
+        for i in 0..MAX_EVENTS {
+            c.handle(&line(0, &format!("/x/{i}")), &mut got);
+        }
+        c.handle(&line(0, "/x/0"), &mut got); // seen before the cap: not dropped
+        c.handle(&line(0, "/x/new"), &mut got);
+        c.handle(&line(0, "/x/new"), &mut got); // the same one again
+        assert_eq!((got.0.len(), c.dropped), (MAX_EVENTS, 1));
     }
 
     #[test]
