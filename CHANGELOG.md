@@ -15,8 +15,9 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   optional field, `reason` (`tartaros.reason` in otlp), with what `tartaros why` answers for
   that path. They come from Seatbelt's own report in the unified log: every deny already
   carried a per-run tag, and the run now reads it with `log stream` started before the
-  command, and at the end waits for a mark of its own to come back through the log, so a
-  host that delivers late (a CI runner) loses none. Measured on macOS 15: 2600 of 2600
+  command, and at the end makes one more denial of its own and waits for it to come back
+  through the kernel's report queue, so a host that delivers late (a CI runner) loses none;
+  if it does not come back within 5 s, stderr says some may be missing. Measured on macOS 15: 2600 of 2600
   distinct denials delivered, under 0.1 s added to a run with `--log` (at most 5 s). Each
   path and operation once a run, at most 2000 (then a count).
   The effect schema stays at v1: `reason` is a new optional field.

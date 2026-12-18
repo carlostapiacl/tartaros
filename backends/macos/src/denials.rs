@@ -41,8 +41,9 @@ pub(crate) struct DenialCollector {
     policy: Policy,
     seen: HashSet<(String, String)>,
     dropped: usize,
-    /// Written to the unified log after the run, with the run's tag: once `log
-    /// stream` delivers it, every denial reported before it has been delivered.
+    /// The run's tag, for the end-of-run denial (see `finish`).
+    tag: String,
+    /// The file name of that denial's path: no other path has it.
     end_mark: String,
 }
 
@@ -87,18 +88,19 @@ impl DenialCollector {
                 return None;
             }
         }
-        let end_mark = format!("tartaros: end of run {tag}");
-        Some(DenialCollector { log, lines: rx, policy: policy.clone(), seen: HashSet::new(), dropped: 0, end_mark })
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let end_mark = format!("tartaros-end-of-run-{}-{nanos}", std::process::id());
+        Some(DenialCollector { log, lines: rx, policy: policy.clone(), seen: HashSet::new(), dropped: 0, tag: tag.to_string(), end_mark })
     }
 
     /// Emit the denial in `line`, if it is one; true if it is the end-of-run mark.
     fn handle(&mut self, line: &str, sink: &mut dyn EffectSink) -> bool {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return false };
         let Some(msg) = v.get("eventMessage").and_then(|m| m.as_str()) else { return false };
-        if msg == self.end_mark {
+        let Some((op, path)) = parse_denial(msg) else { return false };
+        if path.rsplit('/').next() == Some(self.end_mark.as_str()) {
             return true;
         }
-        let Some((op, path)) = parse_denial(msg) else { return false };
         if self.seen.len() >= MAX_EVENTS {
             self.dropped += 1;
         } else if self.seen.insert((op.to_string(), path.to_string())) {
@@ -120,17 +122,17 @@ impl Collector for DenialCollector {
     }
 
     /// The kernel's reports reach `log stream` a moment after the denial, on a busy
-    /// host more than a moment (a CI runner: past 150 ms). So the run writes its own
-    /// mark, tagged like the denials, and reads until the mark comes back: what was
-    /// reported before it has come too. On a quiet Mac that takes a few ms.
+    /// host more than a moment (a CI runner: past 150 ms). So after the run one more
+    /// denial is made, tagged like the others, and the log is read until it comes
+    /// back: it goes through the kernel's report queue behind the agent's, so what
+    /// was reported before it has come too. A mark written with syslog() does not
+    /// do: on a CI runner it came back before the kernel's reports.
     fn finish(&mut self, sink: &mut dyn EffectSink) {
-        if let Ok(mark) = std::ffi::CString::new(self.end_mark.as_str()) {
-            unsafe { libc::syslog(libc::LOG_NOTICE, c"%s".as_ptr(), mark.as_ptr()) };
-        }
+        self.end_of_run_denial();
         let start = Instant::now();
         let missing = loop {
             let Some(left) = DRAIN_MAX.checked_sub(start.elapsed()) else {
-                break Some(format!("the end-of-run mark did not come back within {} s", DRAIN_MAX.as_secs()));
+                break Some(format!("the end-of-run denial did not come back within {} s", DRAIN_MAX.as_secs()));
             };
             match self.lines.recv_timeout(left) {
                 Ok(line) => {
@@ -139,7 +141,7 @@ impl Collector for DenialCollector {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    break Some(format!("the end-of-run mark did not come back within {} s", DRAIN_MAX.as_secs()))
+                    break Some(format!("the end-of-run denial did not come back within {} s", DRAIN_MAX.as_secs()))
                 }
                 Err(RecvTimeoutError::Disconnected) => {
                     let status = self.log.try_wait().ok().flatten().map(|s| s.to_string()).unwrap_or_else(|| "still running".into());
@@ -156,6 +158,32 @@ impl Collector for DenialCollector {
             self.dropped = 0;
         }
     }
+}
+
+impl DenialCollector {
+    /// `touch` a path in the temp directory under a profile that denies that path
+    /// alone, with the run's tag: the kernel reports it, and nothing is created.
+    fn end_of_run_denial(&self) {
+        let dir = std::env::temp_dir().canonicalize().unwrap_or_else(|_| std::env::temp_dir());
+        let path = dir.join(&self.end_mark);
+        let profile = format!(
+            "(version 1)\n(allow default)\n(deny file-write* (literal {}) (with message \"{}\"))\n",
+            sbpl_string(&path.to_string_lossy()),
+            self.tag
+        );
+        let _ = Command::new("/usr/bin/sandbox-exec")
+            .args(["-p", &profile, "/usr/bin/touch"])
+            .arg(&path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// An SBPL string literal.
+fn sbpl_string(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 impl Drop for DenialCollector {
