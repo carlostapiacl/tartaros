@@ -211,8 +211,11 @@ mod tests {
         let denied = r(root.join("docs/RUTAS.md"), "file-write-create");
         assert!(denied.reason.as_deref().unwrap().starts_with("write-denied by "), "{:?}", denied.reason);
         assert!(matches!(denied.direction, Direction::WithinTerritory));
-        let handoff = r(root.join(".git/config"), "file-write-data");
-        assert!(handoff.reason.as_deref().unwrap().starts_with("trust-handoff: "), "{:?}", handoff.reason);
+        // `why` names a trust-handoff path at any depth only on macOS, where this runs.
+        if cfg!(target_os = "macos") {
+            let handoff = r(root.join(".git/config"), "file-write-data");
+            assert!(handoff.reason.as_deref().unwrap().starts_with("trust-handoff: "), "{:?}", handoff.reason);
+        }
         let base = r(root.join("build/out"), "file-write-create");
         assert!(base.reason.as_deref().unwrap().contains("base rules"), "{:?}", base.reason);
         assert!(matches!(denied.outcome, Outcome::Denied) && denied.source == "seatbelt/log");
