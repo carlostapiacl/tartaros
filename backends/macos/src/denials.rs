@@ -128,15 +128,27 @@ impl Collector for DenialCollector {
             unsafe { libc::syslog(libc::LOG_NOTICE, c"%s".as_ptr(), mark.as_ptr()) };
         }
         let start = Instant::now();
-        while let Some(left) = DRAIN_MAX.checked_sub(start.elapsed()) {
+        let missing = loop {
+            let Some(left) = DRAIN_MAX.checked_sub(start.elapsed()) else {
+                break Some(format!("the end-of-run mark did not come back within {} s", DRAIN_MAX.as_secs()));
+            };
             match self.lines.recv_timeout(left) {
                 Ok(line) => {
                     if self.handle(&line, sink) {
-                        break;
+                        break None;
                     }
                 }
-                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    break Some(format!("the end-of-run mark did not come back within {} s", DRAIN_MAX.as_secs()))
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    let status = self.log.try_wait().ok().flatten().map(|s| s.to_string()).unwrap_or_else(|| "still running".into());
+                    break Some(format!("log stream stopped during the run ({status})"));
+                }
             }
+        };
+        if let Some(why) = missing {
+            eprintln!("tartaros: --log: Seatbelt denials may be missing from the log: {why}");
         }
         if self.dropped > 0 {
             let note = format!("{} more distinct denials not logged (at most {MAX_EVENTS} a run)", self.dropped);
