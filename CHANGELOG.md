@@ -21,6 +21,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   without this. If a mark does not come back within 5 s, stderr says so. Measured on macOS 15:
   2600 of 2600 distinct denials delivered, 40 of 40 runs with their denial, 0.05–0.25 s
   added to a run with `--log`. Each path and operation once a run, at most 2000 (then a count).
+  Only the kernel's reports are taken: the agent can read its run's tag from the profile
+  file and write a line ending in it, and that line is not logged as a denial.
   The effect schema stays at v1: `reason` is a new optional field.
 
 ### Fixed
