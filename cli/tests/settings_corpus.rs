@@ -36,6 +36,7 @@ fn explain_settings(tag: &str, json: &str) -> i32 {
         .envs(["GH_TOKEN", "T", "MY_ID", "MY_SECRET"].map(|n| (n, "x")))
         .output()
         .expect("run tartaros");
+    let _ = std::fs::remove_dir_all(&dir);
     out.status.code().unwrap_or(-1)
 }
 

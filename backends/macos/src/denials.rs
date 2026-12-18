@@ -65,8 +65,9 @@ impl DenialCollector {
             .args(["-c", WATCH, "sh"])
             .arg(std::process::id().to_string())
             .args(["/usr/bin/log", "stream", "--style", "ndjson", "--predicate"])
-            // Only the kernel's reports: the agent can read the tag (it is in the
-            // profile file) and write a line that ends in it, but not as pid 0.
+            // Only the kernel's reports: should the agent learn the tag (the profile
+            // file that holds it is denied to it), it can write a line that ends in
+            // it, but not as pid 0.
             .arg(format!("processID == 0 AND eventMessage ENDSWITH \"{tag}\""))
             .process_group(0)
             .stdin(Stdio::null())

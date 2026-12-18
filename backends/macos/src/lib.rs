@@ -112,7 +112,9 @@ impl SeatbeltBackend {
     /// The callers have refused an empty command.
     fn spawn_tagged(&self, policy: &Policy, command: &[String], tag: &str) -> Result<(std::process::Child, TempProfile), RunError> {
         self.validate(policy).map_err(|e| RunError { reason: e.reason })?;
-        let profile = compile_profile_tagged(policy, Some(tag));
+        let mut profile = build_profile(policy);
+        hide_profiles(&mut profile, &profile_dir());
+        let profile = tag_deny_rules(&profile, tag);
         // Deliver the profile by FILE (`-f`), not `-p <string>` on argv: a profile
         // for a policy with many writable roots can exceed ARG_MAX ("Argument list
         // too long"). The temp file is 0600 and deleted when the returned guard
@@ -1075,6 +1077,25 @@ fn quote(path: &Path) -> String {
     format!("\"{escaped}\"")
 }
 
+/// Where [`TempProfile`] writes the run's profile: the launcher's temp dir.
+fn profile_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
+/// Deny the confined process every run's profile file, its own and those of
+/// runs alongside it: read, the profile is the whole policy and the run's log
+/// tag; write, it could unlink another run's before that run's sandbox-exec
+/// reads it. sandbox-exec has read its own file before the sandbox applies, so
+/// this rule never stands in its way. Appended last, so no allow after it can
+/// re-open the files, also when the temp dir is a writable root.
+fn hide_profiles(profile: &mut String, dir: &Path) {
+    let dir = canonical_best_effort(dir);
+    let dir_re = regex_escape(dir.to_string_lossy().trim_end_matches('/'));
+    profile.push_str(&format!(
+        "(deny file-read* file-write* (regex #\"^{dir_re}/tartaros-sbx-[^/]*\\.sb$\"))\n"
+    ));
+}
+
 /// A Seatbelt profile written to a private temp file, passed to `sandbox-exec -f`
 /// (so the profile never rides argv and cannot hit ARG_MAX). The file is created
 /// 0600 under a unique name and deleted when this guard drops — which the run
@@ -1094,7 +1115,10 @@ impl TempProfile {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut path = std::env::temp_dir();
+        if seq == 0 {
+            sweep_orphan_profiles(&profile_dir());
+        }
+        let mut path = profile_dir();
         path.push(format!("tartaros-sbx-{}-{nanos}-{seq}.sb", std::process::id()));
         let mut f = std::fs::OpenOptions::new()
             .write(true)
@@ -1112,6 +1136,32 @@ impl TempProfile {
     }
 }
 
+/// Remove the profiles of runs whose launcher is gone. A launcher killed with
+/// SIGKILL cannot drop its [`TempProfile`], and its policy would stay on disk.
+/// Only files named by a pid that no longer exists, once per launcher.
+fn sweep_orphan_profiles(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(pid) = orphan_pid(&name.to_string_lossy()) else { continue };
+        // SAFETY: kill with signal 0 only checks that the pid exists.
+        let gone = unsafe { libc::kill(pid, 0) } != 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// The launcher pid in a profile file's name (`tartaros-sbx-<pid>-<ns>-<seq>.sb`).
+fn orphan_pid(name: &str) -> Option<libc::pid_t> {
+    let rest = name.strip_prefix("tartaros-sbx-")?.strip_suffix(".sb")?;
+    let mut parts = rest.split('-');
+    let pid = parts.next()?.parse::<libc::pid_t>().ok().filter(|p| *p > 0)?;
+    let ok = parts.count() == 2;
+    ok.then_some(pid)
+}
+
 impl Drop for TempProfile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
@@ -1121,6 +1171,34 @@ impl Drop for TempProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_runs_profile_is_hidden_last() {
+        let policy = Policy { writable_roots: vec![PathBuf::from("/work")], ..Default::default() };
+        let mut prof = compile_profile(&policy);
+        hide_profiles(&mut prof, Path::new("/nonexistent-tmp.d/T/"));
+        let last = prof.lines().last().unwrap();
+        assert_eq!(
+            last,
+            "(deny file-read* file-write* (regex #\"^/nonexistent-tmp\\.d/T/tartaros-sbx-[^/]*\\.sb$\"))",
+            "after every allow, so a writable temp dir cannot re-open it"
+        );
+    }
+
+    #[test]
+    fn only_a_profiles_own_name_gives_a_pid_to_sweep() {
+        assert_eq!(orphan_pid("tartaros-sbx-4242-1797567441075843000-0.sb"), Some(4242));
+        for other in [
+            "tartaros-sbx-4242-1797567441075843000-0.sb.bak",
+            "tartaros-sbx-0-1-0.sb",
+            "tartaros-sbx-x-1-0.sb",
+            "tartaros-sbx-4242-1.sb",
+            "tartaros-settings-4242-class",
+            "mine.sb",
+        ] {
+            assert_eq!(orphan_pid(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn a_symlink_cannot_take_a_handoff_ancestors_name() {

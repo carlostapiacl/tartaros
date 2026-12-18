@@ -21,12 +21,20 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   without this. If a mark does not come back within 5 s, stderr says so. Measured on macOS 15:
   2600 of 2600 distinct denials delivered, 40 of 40 runs with their denial, 0.05–0.25 s
   added to a run with `--log`. Each path and operation once a run, at most 2000 (then a count).
-  Only the kernel's reports are taken: the agent can read its run's tag from the profile
-  file and write a line ending in it, and that line is not logged as a denial.
+  Only the kernel's reports are taken: a line the agent writes to the log ending in the
+  run's tag is not logged as a denial.
   The effect schema stays at v1: `reason` is a new optional field.
 
 ### Fixed
 
+- **macOS: the agent can no longer read the Seatbelt profile of its run, or of any other.**
+  The profile is written to the launcher's temp dir for `sandbox-exec -f`, 0600 and owned by
+  the same user as the agent, so a confined process could read the whole policy of its own
+  run and of every run alongside it, and the run's log tag. The profile now denies reading
+  and writing every `tartaros-sbx-*.sb` in that dir, as its last rule, so a writable temp
+  dir does not re-open them; `sandbox-exec` reads its file before the sandbox applies. And a
+  launcher killed with SIGKILL left its profile behind: the next run removes the profiles
+  named by a pid that no longer exists.
 - **`tartaros setup apparmor` gives the right reason for refusing an npm install.** It
   said the path was "not a plain absolute path AppArmor can name", because of the `@` in
   `@carlostapiacl`, when the reason that matters is that a user other than root can replace
