@@ -439,7 +439,7 @@ fn denied_writes_are_logged_with_their_rule() {
         denied
             .iter()
             .find(|v| v["target"].as_str().unwrap().ends_with(end))
-            .unwrap_or_else(|| panic!("no denial for {end} in:\n{text}\ntartaros stderr:\n{stderr}\n{}", seatbelt_report_probe(&dir)))["reason"]
+            .unwrap_or_else(|| panic!("no denial for {end} in:\n{text}\ntartaros stderr:\n{stderr}\n{}\n{}", seatbelt_report_probe(&dir), raw_reports_of_a_run(&work, &dir)))["reason"]
             .as_str()
             .unwrap()
             .to_string()
@@ -488,5 +488,46 @@ fn seatbelt_report_probe(dir: &std::path::Path) -> String {
         rest.len(),
         String::from_utf8_lossy(&Command::new("sw_vers").output().unwrap().stdout),
         String::from_utf8_lossy(&Command::new("id").output().unwrap().stdout),
+    )
+}
+
+/// Every Seatbelt report while tartaros runs the same kind of denied write, unfiltered
+/// by tag, as the kernel wrote it: printed when the test above finds none.
+#[cfg(target_os = "macos")]
+fn raw_reports_of_a_run(work: &std::path::Path, dir: &std::path::Path) -> String {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let mut log = Command::new("/usr/bin/log")
+        .args(["stream", "--style", "ndjson", "--predicate", "senderImagePath ENDSWITH \"Sandbox\""])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(log.stdout.take().unwrap());
+    let mut first = String::new();
+    let _ = out.read_line(&mut first);
+    let target = dir.join("again.txt");
+    let run = Command::new(BIN)
+        .args(["run", "--write"])
+        .arg(work)
+        .arg("--log")
+        .arg(dir.join("again.jsonl"))
+        .args(["--", "/bin/sh", "-c", &format!("echo a > {}", target.display())])
+        .output()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    let _ = log.kill();
+    let mut rest = String::new();
+    let _ = std::io::Read::read_to_string(&mut out, &mut rest);
+    let msgs: Vec<String> = rest
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter_map(|v| v["eventMessage"].as_str().map(str::to_string))
+        .filter(|m| m.contains("again.txt"))
+        .collect();
+    format!(
+        "raw: {} Sandbox reports in all, for again.txt: {msgs:?}; that run's log: {:?}; stderr: {:?}",
+        rest.lines().count(),
+        std::fs::read_to_string(dir.join("again.jsonl")).unwrap_or_default(),
+        String::from_utf8_lossy(&run.stderr)
     )
 }
