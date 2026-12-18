@@ -1074,6 +1074,7 @@ name = "tartaros-macos"
 version = "0.1.0-alpha.36"
 dependencies = [
  "libc",
+ "serde_json",
  "tartaros-core",
 ]
 

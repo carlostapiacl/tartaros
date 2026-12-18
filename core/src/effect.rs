@@ -91,8 +91,11 @@ pub struct EffectEvent {
     pub target: String,
     pub direction: Direction,
     pub outcome: Outcome,
-    /// Which collector produced this, e.g. "net/proc", "net/lsof", "seatbelt-log".
+    /// Which collector produced this, e.g. "net/proc", "net/lsof", "seatbelt/log".
     pub source: String,
+    /// The rule that decided it, when the collector can tell: for a denial, which
+    /// part of the policy denied it (`tartaros why`'s answer). Written only when set.
+    pub reason: Option<String>,
 }
 
 impl EffectEvent {
@@ -117,7 +120,14 @@ impl EffectEvent {
             direction,
             outcome,
             source: source.into(),
+            reason: None,
         }
+    }
+
+    /// The same event with the rule that decided it.
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
     }
 
     /// One JSON object, no trailing newline. Hand-rolled to keep `core`
@@ -126,7 +136,7 @@ impl EffectEvent {
     /// field keeps it, a change that breaks a reader raises it.
     pub fn to_json(&self) -> String {
         format!(
-            "{{\"v\":{EFFECT_FORMAT_VERSION},\"ts\":{},\"role\":{},\"axis\":\"{}\",\"action\":{},\"target\":{},\"direction\":\"{}\",\"outcome\":\"{}\",\"source\":{}}}",
+            "{{\"v\":{EFFECT_FORMAT_VERSION},\"ts\":{},\"role\":{},\"axis\":\"{}\",\"action\":{},\"target\":{},\"direction\":\"{}\",\"outcome\":\"{}\",\"source\":{}{}}}",
             self.ts_unix_ms,
             json_str(&self.role),
             self.axis.as_str(),
@@ -135,6 +145,7 @@ impl EffectEvent {
             self.direction.as_str(),
             self.outcome.as_str(),
             json_str(&self.source),
+            self.reason.as_deref().map(|r| format!(",\"reason\":{}", json_str(r))).unwrap_or_default(),
         )
     }
 }
@@ -225,7 +236,7 @@ impl EffectEvent {
     pub fn to_otlp(&self, trace: Option<&TraceContext>) -> String {
         let action = if self.action.starts_with("broker-connect") { "connect" } else { self.action.as_str() };
         let attr = |k: &str, v: &str| format!("{{\"key\":\"{k}\",\"value\":{{\"stringValue\":{}}}}}", json_str(v));
-        let attrs = [
+        let mut attrs = vec![
             attr("effect.axis", self.axis.as_str()),
             attr("effect.action", action),
             attr("effect.target", &self.target),
@@ -234,8 +245,11 @@ impl EffectEvent {
             attr("tartaros.action", &self.action),
             attr("tartaros.direction", self.direction.as_str()),
             attr("tartaros.role", &self.role),
-        ]
-        .join(",");
+        ];
+        if let Some(r) = &self.reason {
+            attrs.push(attr("tartaros.reason", r));
+        }
+        let attrs = attrs.join(",");
         let ts = self.ts_unix_ms * 1_000_000;
         let trace = trace
             .map(|t| format!(",\"traceId\":\"{}\",\"spanId\":\"{}\"", t.trace_id, t.span_id))
@@ -364,6 +378,10 @@ pub trait Collector {
     fn name(&self) -> &str;
     /// Observe now and emit any new effects into `sink`.
     fn poll(&mut self, sink: &mut dyn EffectSink);
+    /// After the run, and after the supervisor's last `poll`: emit what is still on
+    /// its way, for a collector that reads a stream the kernel writes a moment
+    /// later. Nothing by default.
+    fn finish(&mut self, _sink: &mut dyn EffectSink) {}
 }
 
 #[cfg(test)]

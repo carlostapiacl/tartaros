@@ -161,11 +161,20 @@ each line is a JSON object, schema [`schema/effect/v1.json`](schema/effect/v1.js
  "target":"8.8.8.8:53","direction":"outside","outcome":"denied","source":"net/proc"}
 ```
 
+`reason`, when present, is the rule that decided the event. On macOS each read or write the
+profile denied is logged (`source` `seatbelt/log`, `action` the Seatbelt operation such as
+`file-write-create`) with the reason `tartaros why` would give: `outside every writable root`,
+`write-denied by PATH`, `trust-handoff: NAME is protected at any depth under ROOT`, or the
+profile's base rules when no rule of the policy names the path. Each path and operation once a
+run, at most 2000 a run (then one `denied-not-logged` event with the count). Reading them adds
+about 0.2 s to a run with `--log`.
+
 With `--log --log-format otlp` each line is an OpenTelemetry `ExportLogsServiceRequest` (the
 Collector file exporter's shape): the time as `timeUnixNano`, the event name `effect.<axis>`, the
 attributes `effect.axis`, `effect.action` (`connect` for every egress broker decision),
 `effect.target`, `effect.outcome` and `effect.source` (`tartaros/<collector>`), and
-`tartaros.action` (the original action), `tartaros.direction` and `tartaros.role`; with the
+`tartaros.action` (the original action), `tartaros.direction`, `tartaros.role` and, when set,
+`tartaros.reason`; with the
 launcher's `TRACEPARENT`, its trace and span ids. `--egress-log` is always jsonl. Axes, collectors and record modes: [CATALOG.md](../CATALOG.md).
 
 For a SIEM, an event maps onto [OCSF](https://schema.ocsf.io/) as:

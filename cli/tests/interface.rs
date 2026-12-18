@@ -395,3 +395,56 @@ fn effect_log_lines_follow_their_schema() {
     }
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// macOS: a write the profile denies is in `--log`, with the rule that denied it, and the
+/// line follows the effect schema. An agent that got EPERM can tell "outside the writable
+/// roots" from "write-denied" from "trust-handoff" without guessing.
+#[test]
+#[cfg(target_os = "macos")]
+fn denied_writes_are_logged_with_their_rule() {
+    let dir = tmp("denied").canonicalize().unwrap();
+    let work = dir.join("w");
+    std::fs::create_dir_all(work.join("docs")).unwrap();
+    std::fs::create_dir_all(work.join(".git")).unwrap();
+    let log = dir.join("effects.jsonl");
+    let script = format!(
+        "echo a > {d}/outside.txt; echo b > {w}/docs/RUTAS.md; echo c > {w}/.git/config; true",
+        d = dir.display(),
+        w = work.display()
+    );
+    let out = Command::new(BIN)
+        .args(["run", "--write"])
+        .arg(&work)
+        .arg("--write-deny")
+        .arg(work.join("docs"))
+        .arg("--log")
+        .arg(&log)
+        .args(["--", "/bin/sh", "-c", &script])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = std::fs::read_to_string(&log).unwrap();
+    let s = schema("effect");
+    let denied: Vec<serde_json::Value> = text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &serde_json::Value| v["source"] == "seatbelt/log")
+        .collect();
+    for v in &denied {
+        assert_valid(&s, v);
+        assert_described(&s, v, "");
+    }
+    let reason = |end: &str| {
+        denied
+            .iter()
+            .find(|v| v["target"].as_str().unwrap().ends_with(end))
+            .unwrap_or_else(|| panic!("no denial for {end} in:\n{text}"))["reason"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(reason("/outside.txt"), "outside every writable root");
+    assert!(reason("/docs/RUTAS.md").starts_with("write-denied by "));
+    assert!(reason("/.git/config").starts_with("trust-handoff: .git/config"));
+    let _ = std::fs::remove_dir_all(dir);
+}
