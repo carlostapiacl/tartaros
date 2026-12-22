@@ -2439,12 +2439,17 @@ mod tests {
         assert!(roots_without_new_entries(&policy).is_empty());
     }
 
-    /// A repository with its hooks and config, so no git placeholder is made.
+    /// A repository with its hooks and config (and, when `whole`, the
+    /// `config.worktree` git seldom writes), so without a mount namespace no
+    /// git placeholder is made in it.
     #[cfg(target_os = "linux")]
-    fn repo_in(dir: &std::path::Path) {
+    fn repo_in(dir: &std::path::Path, whole: bool) {
         std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
         std::fs::write(dir.join(".git/config"), "[core]\n").unwrap();
         std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        if whole {
+            std::fs::write(dir.join(".git/config.worktree"), "").unwrap();
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2461,20 +2466,26 @@ mod tests {
         // plan) or three times (the carve read it again). Once with the bind
         // mounts; once with the carve, here forced by a dangling handoff link
         // (a bind needs something to bind), when no git placeholder is made.
-        for carve in [false, true] {
-            let root = scratch(if carve { "one-walk-carve" } else { "one-walk-bind" });
-            repo_in(&root);
-            repo_in(&root.join("sub"));
+        // Without a mount namespace a repository with no `config.worktree`
+        // (most) gets one, and the carve walks again after it: two walks there.
+        let ns = namespace::mount_ns_capable();
+        for (carve, whole) in [(false, true), (true, true), (false, false)] {
+            let root = scratch(&format!("one-walk-{carve}-{whole}"));
+            repo_in(&root, whole);
+            repo_in(&root.join("sub"), whole);
             std::fs::write(root.join("sub/.mcp.json"), "{}").unwrap();
             if carve {
                 let _ = std::os::unix::fs::symlink(root.join("nowhere"), root.join(".claude"));
             }
             let policy = Policy { writable_roots: vec![root.clone()], ..Default::default() };
-            assert_eq!(uses_bind_mounts(&policy), !carve && namespace::mount_ns_capable());
+            assert_eq!(uses_bind_mounts(&policy), !carve && ns);
             let before = tartaros_core::handoff_walks_on_this_thread();
             assert_eq!(run_sh(&policy, "true"), 0);
             let walks = tartaros_core::handoff_walks_on_this_thread() - before;
-            assert_eq!(walks, 1, "carve: {carve}");
+            let placeholders = !ns && !whole;
+            assert_eq!(walks, if placeholders { 2 } else { 1 }, "carve: {carve}, mount namespace: {ns}, config.worktree: {whole}");
+            // The placeholders are gone after the run.
+            assert!(!root.join(".git/config.worktree").exists() || whole);
         }
     }
 
@@ -2484,25 +2495,28 @@ mod tests {
         // Nothing of one run's walk is kept for the next: a repository and a
         // handoff file made between two runs in the same process are held by
         // the second. The guard is off (library default), so what holds them
-        // is the walk alone.
+        // is the walk alone. Without a mount namespace the carve takes new
+        // entries in neither the root nor `deep` (a deny lies below each), so
+        // the write that must succeed goes into `ok`, made before the run.
         let root = scratch("between-runs");
         let policy = Policy { writable_roots: vec![root.clone()], ..Default::default() };
         assert!(!policy.protect_nested_handoff);
         let cd = format!("cd {} || exit 9; ", root.display());
         assert_eq!(run_sh(&policy, &format!("{cd}echo a > first")), 0);
         let sub = root.join("sub");
-        repo_in(&sub);
+        repo_in(&sub, false);
         std::fs::remove_dir(sub.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(root.join("ok")).unwrap();
         std::fs::write(sub.join(".mcp.json"), "orig").unwrap();
         std::fs::create_dir_all(root.join("deep/er")).unwrap();
         std::fs::write(root.join("deep/er/.envrc"), "orig").unwrap();
         let code = run_sh(
             &policy,
             &format!("{cd}cd sub; echo x >> .mcp.json; echo x >> .git/config; mkdir -p .git/hooks; echo x > .git/hooks/pre-commit; \
-             echo x >> ../deep/er/.envrc; echo b > ../second"),
+             echo x >> ../deep/er/.envrc; echo b > ../ok/second"),
         );
         assert_eq!(code, 0, "the last write is allowed");
-        assert_eq!(std::fs::read_to_string(root.join("second")).unwrap(), "b\n");
+        assert_eq!(std::fs::read_to_string(root.join("ok/second")).unwrap(), "b\n");
         assert_eq!(std::fs::read_to_string(sub.join(".mcp.json")).unwrap(), "orig");
         assert_eq!(std::fs::read_to_string(sub.join(".git/config")).unwrap(), "[core]\n");
         assert_eq!(std::fs::read_to_string(root.join("deep/er/.envrc")).unwrap(), "orig");

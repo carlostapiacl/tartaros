@@ -29,7 +29,10 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
   refuses new entries walked every writable root, then the plan walked it again: twice with
   the read-only binds, three times with the carve, which read it once more. Now the warning is read off the run's own carve, and the carve reads
   the plan's walk unless the run made git placeholders in between (then it walks again, as
-  before, because a placeholder can make a dangling link resolve). Nothing is kept from one
+  before, because a placeholder can make a dangling link resolve). Those are made only
+  without a mount namespace, in a repository that lacks one of its git internals; most lack
+  `config.worktree`, so on such a host (Ubuntu's default AppArmor restriction) a run in a
+  repository usually walks twice, not three times. Nothing is kept from one
   run to the next: a repository or a handoff file made just before a run is held by it (a
   test makes both between two runs in one process, with the guard off, so only the walk
   can hold them). Without a mount namespace the warning now also counts the git placeholders, as the carve does.
