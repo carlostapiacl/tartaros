@@ -36,7 +36,12 @@ than you asked for.
   since 0.1.0-alpha.30): a seccomp user-notification filter sends every syscall that
   makes a name to the supervisor, which refuses one that matches the handoff set
   at any depth, the same patterns macOS writes as regexes, and performs every
-  other itself on a thread carrying the run's Landlock ruleset. A repository
+  other itself on a thread carrying the run's Landlock ruleset. Each such call
+  waits for that thread: `TARTAROS_GUARD_STATS=1` in tartaros's environment
+  prints, when the run ends, how many calls it served, how long they took on it
+  (p50, p99, max), how many it refused and how many processes it kept; an
+  absolute path instead appends the same as one JSON object to that file (since
+  0.1.0-alpha.39). It only counts. A repository
   the agent makes during the run gets `*.sample` hooks and a `.git/config` that
   holds only the keys `git init` and `git clone` write, checked before the guard
   writes it, so `git init`, `git clone` and `git commit` work there and

@@ -32,6 +32,8 @@ mod metanotify;
 #[cfg(target_os = "linux")]
 mod handoffguard;
 #[cfg(target_os = "linux")]
+mod guardstats;
+#[cfg(target_os = "linux")]
 mod namespace;
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -185,10 +187,11 @@ impl LandlockBackend {
         let procs = cg.as_ref().map(|c| c.procs_path());
         // If confined_command or spawn fails here, `cg` drops and tears down the
         // cgroup — no explicit cleanup, no leak on the error paths.
-        let (child, placeholders) = spawn_confined(policy, command, procs)?;
+        let (child, launched) = spawn_confined(policy, command, procs)?;
         let mut cols = make_collectors(child.id());
         let code = supervise(child, policy.timeout, cg.as_ref().map(|c| c.dir()), &mut cols, sink);
-        drop(placeholders);
+        report_guard_stats(&launched);
+        drop(launched);
         Ok(RunOutcome { exit_code: code }) // cg drops here -> cgroup torn down
     }
 
@@ -224,9 +227,10 @@ fn run_impl(policy: &Policy, command: &[String]) -> Result<RunOutcome, RunError>
     }
     let procs = cg.as_ref().map(|c| c.procs_path());
     // `cg` drops on every exit path (incl. the `?` below) -> cgroup torn down.
-    let (child, placeholders) = spawn_confined(policy, command, procs)?;
+    let (child, launched) = spawn_confined(policy, command, procs)?;
     let code = supervise(child, policy.timeout, cg.as_ref().map(|c| c.dir()), &mut [], &mut VecSink::default());
-    drop(placeholders); // the run is over: remove the absent-handoff placeholders
+    report_guard_stats(&launched);
+    drop(launched); // the run is over: remove the absent-handoff placeholders
     Ok(RunOutcome { exit_code: code })
 }
 
@@ -262,14 +266,15 @@ fn spawn_confined(
     policy: &Policy,
     command: &[String],
     cgroup_procs: Option<String>,
-) -> Result<(std::process::Child, Placeholders), RunError> {
+) -> Result<(std::process::Child, Launched), RunError> {
     let mut attempt = 1;
+    let mut warned = false;
     loop {
         let planned = match confined_command(policy, command, cgroup_procs.clone()) {
             Err(e) if e.reason.starts_with(PLAN_VANISHED) => Err(e.reason[PLAN_VANISHED.len()..].to_string()),
             other => Ok(other?),
         };
-        let (mut cmd, placeholders, mount_targets) = match planned {
+        let Planned { mut cmd, placeholders, mount_targets, new_entries, guard_stats } = match planned {
             Ok(p) => p,
             Err(reason) => {
                 let Some(pause) = VANISHED_PAUSES_MS.get(attempt - 1) else {
@@ -286,8 +291,13 @@ fn spawn_confined(
                 f(attempt)
             }
         });
+        // Said once, before the command, from the carve the run gets.
+        if let Some(w) = new_entries.filter(|_| !warned) {
+            eprintln!("{w}");
+            warned = true;
+        }
         match spawn_forwarding(&mut cmd) {
-            Ok(child) => return Ok((child, placeholders)),
+            Ok(child) => return Ok((child, Launched { _placeholders: placeholders, guard_stats })),
             Err(e) if e.raw_os_error() == Some(namespace::MOUNT_TARGET_VANISHED) => {
                 // Looked at before the placeholders go, which are bind targets too.
                 let gone = mount_targets.iter().find(|p| std::fs::symlink_metadata(p).is_err()).cloned();
@@ -449,12 +459,19 @@ pub fn git_dirs_without_new_entries(policy: &Policy) -> Vec<PathBuf> {
 /// from one walk of the tree and one carve.
 #[cfg(target_os = "linux")]
 pub fn new_entry_limits(policy: &Policy) -> (Vec<RootWithoutNewEntries>, Vec<PathBuf>) {
-    use tartaros_core::resolve_best_effort;
     let handoff = policy.trust_handoff_rules();
     if robind_targets(policy, &handoff).is_some() {
         return (Vec::new(), Vec::new());
     }
     let grants = policy.linux_write_allowlist_from(&handoff, &on_readonly_mount);
+    new_entry_limits_from(policy, &handoff, &grants)
+}
+
+/// [`new_entry_limits`] of a carve already built (`grants`, from `handoff`):
+/// what a run says it will refuse, read off the grants it gives.
+#[cfg(target_os = "linux")]
+fn new_entry_limits_from(policy: &Policy, handoff: &[tartaros_core::FsRule], grants: &[PathBuf]) -> (Vec<RootWithoutNewEntries>, Vec<PathBuf>) {
+    use tartaros_core::resolve_best_effort;
     let because = carve_because(policy);
     let denied: Vec<PathBuf> = policy
         .fs_rules
@@ -491,6 +508,29 @@ pub fn new_entry_limits(policy: &Policy) -> (Vec<RootWithoutNewEntries>, Vec<Pat
         Vec::new()
     };
     (roots, gits)
+}
+
+/// The warning `run` gives before the command, from [`new_entry_limits`]: say
+/// where the carve will refuse new entries before the first EACCES does,
+/// directly in a writable root with a deny below it, and in a repository's
+/// `.git` (its hooks and config are denied), which makes `git add` and `git
+/// commit` fail on `.git/index.lock`. Measured 2026-11-27 on Ubuntu 24.04
+/// without root: `explain` said it and `run` did not. None when nothing is
+/// refused.
+#[cfg(target_os = "linux")]
+fn new_entry_warning(policy: &Policy, roots: &[RootWithoutNewEntries], gits: &[PathBuf]) -> Option<String> {
+    if roots.is_empty() && gits.is_empty() {
+        return None;
+    }
+    let mut what: Vec<String> = roots.iter().map(|w| w.root.display().to_string()).collect();
+    what.extend(gits.iter().map(|g| format!("{} (git add/commit will fail)", g.display())));
+    let because = roots.first().map(|w| w.because.clone()).unwrap_or_else(|| carve_because(policy));
+    Some(format!(
+        "tartaros: warning: new files cannot be created directly in {}; existing files and subdirectories \
+         are writable. Why: {}",
+        what.join(", "),
+        if because.ends_with('.') { because.clone() } else { format!("{because}.") }
+    ))
 }
 
 /// What holding one write deny costs this run, for a launcher that reports it
@@ -1106,7 +1146,7 @@ fn confined_command(
     policy: &Policy,
     command: &[String],
     cgroup_procs: Option<String>,
-) -> Result<(std::process::Command, Placeholders, Vec<PathBuf>), RunError> {
+) -> Result<Planned, RunError> {
     use landlock::{
         ABI, Access, AccessFs, AccessNet, CompatLevel, Compatible, NetPort, PathBeneath,
         Ruleset, RulesetAttr, RulesetCreatedAttr,
@@ -1320,7 +1360,7 @@ fn confined_command(
     // The trust-handoff rules, walked once for this plan: the strategy, the git
     // placeholders, the carve and the absent-path placeholders all read them. A
     // new plan (a protected path vanished) walks the tree again, as it is then.
-    let handoff = policy.trust_handoff_rules();
+    let mut handoff = policy.trust_handoff_rules();
     let bind_plan = robind_targets(policy, &handoff);
     let use_bind_mounts = bind_plan.is_some();
     let (robind_paths, absent_denies) = match bind_plan {
@@ -1332,13 +1372,28 @@ fn confined_command(
     // create_git_placeholders); made before the carve reads the tree.
     let mut git_placeholders = if use_bind_mounts || ns_capable { Placeholders::default() } else { create_git_placeholders(policy, &handoff).map_err(err)? };
     // Write grant: whole roots when bind mounts protect the handoff; else the carve.
-    // The carve reads the tree as it is after those placeholders, walked again:
-    // one can make a link resolve that was dangling, and a handoff path made
-    // since the plan began is carved out too (as before the walk was shared).
+    // When git placeholders were made, the carve reads the tree as it is after
+    // them, walked again: one can make a link resolve that was dangling. When
+    // none was, nothing of this run changed the tree since the plan's walk a
+    // moment ago, and the carve reads that walk: one walk per run, not two or
+    // three (the start-up warning is read off this carve too, below). Never
+    // kept from one run to the next: each run walks the tree as it is then, so
+    // a repository or a handoff file made just before it is seen.
+    if !git_placeholders.0.is_empty() {
+        handoff = policy.trust_handoff_rules();
+    }
     let write_grants: Vec<PathBuf> = if use_bind_mounts {
         policy.writable_roots.clone()
     } else {
-        policy.linux_write_allowlist_except(&on_readonly_mount)
+        policy.linux_write_allowlist_from(&handoff, &on_readonly_mount)
+    };
+    // Where this carve refuses new entries, for the warning `run` gives before
+    // the command (`spawn_confined` says it once).
+    let new_entries = if use_bind_mounts {
+        None
+    } else {
+        let (roots, gits) = new_entry_limits_from(policy, &handoff, &write_grants);
+        new_entry_warning(policy, &roots, &gits)
     };
     // Absent handoff paths: with a mount namespace, an empty read-only file is
     // put at the first missing component of each (`.git/hooks`, `.mcp.json`,
@@ -1450,17 +1505,19 @@ fn confined_command(
             eprintln!("tartaros: trust-handoff names made below the top level of a root are not checked in this run: {why}");
         }
     }
+    let guard_stats = std::sync::Arc::new(guardstats::Stats::default());
     let guard = if handoff_guard_on(policy) {
         let ruleset = created
             .as_ref()
             .and_then(|r| r.try_clone().ok())
             .and_then(Option::<std::os::fd::OwnedFd>::from)
             .ok_or_else(|| err("handoff guard: cannot share the Landlock ruleset".into()))?;
-        Some(handoffguard::Setup { matcher: tartaros_core::HandoffMatcher::new(policy), ruleset })
+        Some(handoffguard::Setup { matcher: tartaros_core::HandoffMatcher::new(policy), ruleset, stats: guard_stats.clone() })
     } else {
         None
     };
     let guarded = guard.is_some();
+    let guard_stats = guarded.then_some(guard_stats);
     let meta = if ns_capable && !guarded {
         None
     } else {
@@ -1694,7 +1751,37 @@ fn confined_command(
             Ok(())
         });
     }
-    Ok((cmd, placeholders, mount_targets))
+    Ok(Planned { cmd, placeholders, mount_targets, new_entries, guard_stats })
+}
+
+/// A planned run: its command, what it put in the tree, and what it says.
+#[cfg(target_os = "linux")]
+struct Planned {
+    cmd: std::process::Command,
+    placeholders: Placeholders,
+    /// What the child mounts over, to tell which vanished (spawn_confined).
+    mount_targets: Vec<PathBuf>,
+    /// The warning about where the carve refuses new entries.
+    new_entries: Option<String>,
+    /// The guard's counters, when the guard is on.
+    guard_stats: Option<std::sync::Arc<guardstats::Stats>>,
+}
+
+/// A spawned run: what it put in the tree (removed when this drops) and the
+/// guard's counters.
+#[cfg(target_os = "linux")]
+pub(crate) struct Launched {
+    _placeholders: Placeholders,
+    guard_stats: Option<std::sync::Arc<guardstats::Stats>>,
+}
+
+/// After a run, the guard's report when `TARTAROS_GUARD_STATS` asks for one.
+/// Waits up to 200 ms for the guard to serve the run's last calls.
+#[cfg(target_os = "linux")]
+fn report_guard_stats(launched: &Launched) {
+    let Some(sink) = guardstats::sink() else { return };
+    let snap = launched.guard_stats.as_ref().map(|s| s.snapshot(std::time::Duration::from_millis(200)));
+    guardstats::report(&sink, snap.as_ref());
 }
 
 /// Whether this run gets the trust-handoff guard: the handoff set applies,
@@ -2350,5 +2437,75 @@ mod tests {
         let root = scratch("clean");
         let policy = Policy { writable_roots: vec![root], ..Default::default() };
         assert!(roots_without_new_entries(&policy).is_empty());
+    }
+
+    /// A repository with its hooks and config, so no git placeholder is made.
+    #[cfg(target_os = "linux")]
+    fn repo_in(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join(".git/hooks")).unwrap();
+        std::fs::write(dir.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_sh(policy: &Policy, script: &str) -> i32 {
+        use tartaros_core::Backend;
+        let cmd: Vec<String> = ["/bin/sh", "-c", script].iter().map(|s| s.to_string()).collect();
+        LandlockBackend.run(policy, &cmd).expect("ran").exit_code
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_walks_the_tree_once() {
+        // Before alpha.39 a run walked it twice (the start-up warning, then the
+        // plan) or three times (the carve read it again). Once with the bind
+        // mounts; once with the carve, here forced by a dangling handoff link
+        // (a bind needs something to bind), when no git placeholder is made.
+        for carve in [false, true] {
+            let root = scratch(if carve { "one-walk-carve" } else { "one-walk-bind" });
+            repo_in(&root);
+            repo_in(&root.join("sub"));
+            std::fs::write(root.join("sub/.mcp.json"), "{}").unwrap();
+            if carve {
+                let _ = std::os::unix::fs::symlink(root.join("nowhere"), root.join(".claude"));
+            }
+            let policy = Policy { writable_roots: vec![root.clone()], ..Default::default() };
+            assert_eq!(uses_bind_mounts(&policy), !carve && namespace::mount_ns_capable());
+            let before = tartaros_core::handoff_walks_on_this_thread();
+            assert_eq!(run_sh(&policy, "true"), 0);
+            let walks = tartaros_core::handoff_walks_on_this_thread() - before;
+            assert_eq!(walks, 1, "carve: {carve}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_repo_and_a_handoff_file_made_just_before_a_run_are_held() {
+        // Nothing of one run's walk is kept for the next: a repository and a
+        // handoff file made between two runs in the same process are held by
+        // the second. The guard is off (library default), so what holds them
+        // is the walk alone.
+        let root = scratch("between-runs");
+        let policy = Policy { writable_roots: vec![root.clone()], ..Default::default() };
+        assert!(!policy.protect_nested_handoff);
+        let cd = format!("cd {} || exit 9; ", root.display());
+        assert_eq!(run_sh(&policy, &format!("{cd}echo a > first")), 0);
+        let sub = root.join("sub");
+        repo_in(&sub);
+        std::fs::remove_dir(sub.join(".git/hooks")).unwrap();
+        std::fs::write(sub.join(".mcp.json"), "orig").unwrap();
+        std::fs::create_dir_all(root.join("deep/er")).unwrap();
+        std::fs::write(root.join("deep/er/.envrc"), "orig").unwrap();
+        let code = run_sh(
+            &policy,
+            &format!("{cd}cd sub; echo x >> .mcp.json; echo x >> .git/config; mkdir -p .git/hooks; echo x > .git/hooks/pre-commit; \
+             echo x >> ../deep/er/.envrc; echo b > ../second"),
+        );
+        assert_eq!(code, 0, "the last write is allowed");
+        assert_eq!(std::fs::read_to_string(root.join("second")).unwrap(), "b\n");
+        assert_eq!(std::fs::read_to_string(sub.join(".mcp.json")).unwrap(), "orig");
+        assert_eq!(std::fs::read_to_string(sub.join(".git/config")).unwrap(), "[core]\n");
+        assert_eq!(std::fs::read_to_string(root.join("deep/er/.envrc")).unwrap(), "orig");
+        assert!(!sub.join(".git/hooks/pre-commit").exists(), "a hook planted in a repository made before the run");
     }
 }

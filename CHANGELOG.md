@@ -5,6 +5,39 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.39] — 2026-12-22
+
+### Added
+
+- **Linux: `TARTAROS_GUARD_STATS` says what the trust-handoff guard did in a run.** Every
+  call that makes a name or writes through one waits for the guard thread, and until now
+  nothing said how many there were or how long they took. With `TARTAROS_GUARD_STATS=1`
+  in tartaros's environment, the run ends with one line on stderr: the calls the guard
+  served, their time on the guard thread (p50, p99, max, mean, total), how many it refused
+  (EACCES/EPERM), how many failed with the agent's own error, how many it refused for want
+  of descriptors, and how many processes it kept at most. An absolute path instead appends
+  the same as one JSON object to that file, for a CI that adds it to its phases. It only
+  counts: no decision reads it, and the agent neither sees nor sets the variable. Not on
+  macOS, where Seatbelt has no such thread.
+  Measured on Linux 7.2 (8 cores, tmpfs), a run that creates, reads and renames 10,000
+  files (20,001 calls): p50 57 µs, p99 107–123 µs, 1.10–1.17 s in all on the guard
+  thread, against a run of 1.60–1.76 s that takes 0.50–0.77 s unconfined.
+
+### Changed
+
+- **Linux: a run walks the tree once.** Before, the start-up warning about where the carve
+  refuses new entries walked every writable root, then the plan walked it again: twice with
+  the read-only binds, three times with the carve, which read it once more. Now the warning is read off the run's own carve, and the carve reads
+  the plan's walk unless the run made git placeholders in between (then it walks again, as
+  before, because a placeholder can make a dangling link resolve). Nothing is kept from one
+  run to the next: a repository or a handoff file made just before a run is held by it (a
+  test makes both between two runs in one process, with the guard off, so only the walk
+  can hold them). Without a mount namespace the warning now also counts the git placeholders, as the carve does.
+  Measured on the same host with the read-only binds (`hostile-code`, `/bin/true`, two
+  rounds, medians): a root of ~72,000 entries 0.148–0.179 s before, 0.089–0.105 s now; of
+  ~204,000 entries 0.348–0.387 s before, 0.221–0.254 s now; an empty root unchanged
+  (21–26 ms).
+
 ## [0.1.0-alpha.38] — 2026-12-22
 
 ### Fixed

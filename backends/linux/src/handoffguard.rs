@@ -59,6 +59,7 @@ use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::{mpsc, Arc};
 use tartaros_core::HandoffMatcher;
+use crate::guardstats::Outcome;
 
 const SYS_OPENAT2: i64 = 437;
 /// `renameat` on aarch64: in the generic table (38, LP64 only) and what glibc's
@@ -171,6 +172,8 @@ fn kernel_has_addfd() -> bool {
 pub(crate) struct Setup {
     pub(crate) matcher: HandoffMatcher,
     pub(crate) ruleset: OwnedFd,
+    /// What the guard did, counted for `TARTAROS_GUARD_STATS` (guardstats.rs).
+    pub(crate) stats: Arc<crate::guardstats::Stats>,
 }
 
 /// What the guard asks the supervisor's unrestricted thread for.
@@ -239,6 +242,16 @@ pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>
         let nofile = raise_nofile();
         let restricted = restrict_this_thread(setup.ruleset.as_raw_fd());
         drop(setup.ruleset);
+        let stats = setup.stats;
+        stats.nofile(nofile);
+        // Said finished however this thread ends.
+        struct Finish(Arc<crate::guardstats::Stats>);
+        impl Drop for Finish {
+            fn drop(&mut self) {
+                self.0.finish();
+            }
+        }
+        let _finish = Finish(stats.clone());
         let cap = cache_cap(nofile);
         let mut g = Guard {
             matcher: setup.matcher,
@@ -268,15 +281,20 @@ pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>
             }
             let nr = req.data.nr as i64;
             if !serves(nr) {
+                stats.metadata();
                 let _ = g.ask.send(Ask::Meta(req));
                 continue;
             }
             if observed(nr) {
+                stats.observed();
                 g.observe(&req);
                 continue;
             }
+            // Only counted: the clock decides nothing.
+            let began = std::time::Instant::now();
             if !restricted {
                 reply(g.fd, req.id, -libc::EACCES);
+                stats.served(began.elapsed(), Outcome::Denied);
                 continue;
             }
             let mut decided = g.decide(&req);
@@ -285,26 +303,36 @@ pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>
                 g.procs.clear();
                 decided = g.decide(&req);
             }
+            stats.kept(g.procs.len());
             match decided {
                 Err(e) if out_of_fds(e) => {
                     say_out_of_fds(g.nofile, g.procs.len(), nr, req.pid);
                     reply(g.fd, req.id, -libc::ENFILE);
+                    stats.served(began.elapsed(), Outcome::OutOfFds);
                 }
-                Err(e) => reply(g.fd, req.id, -e),
+                Err(e) => {
+                    reply(g.fd, req.id, -e);
+                    stats.served(began.elapsed(), Outcome::of_errno(e));
+                }
                 Ok(job) => {
                     if matches!(job.op, Exec::Open { blocking: true, .. } | Exec::Reopen { blocking: true, .. }) {
                         // A FIFO open waits for its other end, which may come
                         // through this thread: on a thread of its own (it
                         // inherits this one's Landlock domain).
                         let l = listener.clone();
+                        let st = stats.clone();
                         let _ = std::thread::Builder::new().name("tartaros-guard-fifo".into()).spawn(move || {
-                            run(job, l.as_raw_fd());
+                            let (_, e) = run(job, l.as_raw_fd());
+                            st.ended(Outcome::of_errno(e));
                         });
+                        stats.served(began.elapsed(), Outcome::Done);
                         continue;
                     }
                     let renamed_dir = matches!(job.op, Exec::Rename { dir: true, .. });
                     let record = job.record;
-                    if let (Some(rec), Some(made)) = (record, run(job, g.fd)) {
+                    let (made, e) = run(job, g.fd);
+                    stats.served(began.elapsed(), Outcome::of_errno(e));
+                    if let (Some(rec), Some(made)) = (record, made) {
                         match rec {
                             Record::GitDir => g.git_dirs.insert(made),
                             Record::HookDir => g.hook_dirs.insert(made),
@@ -1043,8 +1071,9 @@ unsafe fn put_config(p1: &OwnedFd, n1: &CString, p2: &OwnedFd, n2: &CString, tex
 
 /// Perform the call (on this thread, with the run's Landlock ruleset) and
 /// answer the agent. Returns the device and inode of a directory it made
-/// that is to be recorded.
-fn run(job: Job, listener: RawFd) -> Option<(u64, u64)> {
+/// that is to be recorded, and the errno the call ended with (0: done), which
+/// only the guard's counters read.
+fn run(job: Job, listener: RawFd) -> (Option<(u64, u64)>, i32) {
     unsafe { libc::umask(job.umask as libc::mode_t) };
     let mut made = None;
     let r: Result<Option<OwnedFd>, i32> = unsafe {
@@ -1075,18 +1104,28 @@ fn run(job: Job, listener: RawFd) -> Option<(u64, u64)> {
             ) as i32),
         }
     };
-    match r {
-        Ok(Some(fd)) => add_fd(listener, job.id, fd, job.cloexec),
-        Ok(None) => reply(listener, job.id, 0),
+    let errno = match r {
+        Ok(Some(fd)) => {
+            add_fd(listener, job.id, fd, job.cloexec);
+            0
+        }
+        Ok(None) => {
+            reply(listener, job.id, 0);
+            0
+        }
         // This thread made the call: a full table is tartaros's, not an errno
         // for the agent to take as its own.
         Err(e) if out_of_fds(e) => {
             say_out_of_fds(current_nofile(), 0, -1, 0);
             reply(listener, job.id, -libc::ENFILE);
+            libc::ENFILE
         }
-        Err(e) => reply(listener, job.id, -e),
-    }
-    made
+        Err(e) => {
+            reply(listener, job.id, -e);
+            e
+        }
+    };
+    (made, errno)
 }
 
 fn ok(r: i32) -> Result<Option<OwnedFd>, i32> {

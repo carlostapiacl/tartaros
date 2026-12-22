@@ -248,6 +248,22 @@ pub(crate) fn expand_root(root: &Path, names: &[&str], home: bool, open: &[PathB
     expand_root_with(root, names, home, open, walk_threads(), out);
 }
 
+thread_local! {
+    static WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times [`crate::Policy::trust_handoff_rules`] walked the writable
+/// roots on this thread. A test reads it before and after planning a run to
+/// hold the run to one walk of the tree (CHANGELOG 0.1.0-alpha.39).
+#[doc(hidden)]
+pub fn handoff_walks_on_this_thread() -> usize {
+    WALKS.with(|w| w.get())
+}
+
+pub(crate) fn count_walk() {
+    WALKS.with(|w| w.set(w.get() + 1));
+}
+
 /// How many threads the walk may use on a large tree: listing directories is
 /// waiting on the filesystem, which several threads do side by side. Up to 8;
 /// `TARTAROS_WALK_THREADS` sets it (1 on a spinning disk, where reading in

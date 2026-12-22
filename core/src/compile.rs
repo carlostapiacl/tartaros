@@ -365,6 +365,7 @@ impl Policy {
         if !self.trust_handoff_on() {
             return Vec::new();
         }
+        crate::handoff::count_walk();
         let names = self.handoff_config_names();
         let open: Vec<PathBuf> = self.handoff_open().map(|e| resolve_best_effort(e)).collect();
         let mut out = Vec::new();
