@@ -139,8 +139,9 @@ and scratch directories shipped in 0.1.0-alpha.34, and a trust-handoff walk that
 exists, so a large workspace starts in seconds instead of minutes, in 0.1.0-alpha.35. The written, versioned
 interface ([`docs/interface.md`](docs/interface.md)), with its JSON Schemas and the exit codes of `env` and
 `timeout`, shipped in 0.1.0-alpha.36. On macOS, `--log` recording each denied read and write with the rule
-that denied it, and the run's Seatbelt profile closed to the agent, shipped in 0.1.0-alpha.37. The details
-are in the [changelog](CHANGELOG.md).
+that denied it, and the run's Seatbelt profile closed to the agent, shipped in 0.1.0-alpha.37. On Linux, a
+trust-handoff guard that no longer runs out of file descriptors in a long run shipped in 0.1.0-alpha.38. The
+details are in the [changelog](CHANGELOG.md).
 
 ## How to help
 
