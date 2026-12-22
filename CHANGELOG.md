@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.38] — 2026-12-22
+
 ### Fixed
 
 - **Linux: the trust-handoff guard no longer runs out of file descriptors in a long run.**
