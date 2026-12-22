@@ -41,6 +41,12 @@
 //! supervisor's unrestricted thread, once per process, and kept by the guard
 //! until the process changes it (`umask`, `chdir`, `fchdir` and `execve` are
 //! seen and continued, which is safe: nothing is decided on their arguments).
+//! What is kept of a process is up to four descriptors: the guard raises
+//! tartaros's RLIMIT_NOFILE soft limit to the hard one when it starts (after
+//! the agent's limits are set), keeps at most a quarter of what is left after
+//! a reserve, and drops what it kept of exited processes. A call it cannot
+//! serve for want of descriptors is refused (ENFILE) and said on tartaros's
+//! stderr as that, not as a policy denial.
 //! A call costs the agent two wake-ups, there and back. Neither thread holds
 //! capabilities.
 //!
@@ -202,9 +208,13 @@ pub(crate) fn process(pid: u32) -> Result<Process, i32> {
     }
     // Everything below is read after the pidfd: what belongs to an earlier
     // process at this pid cannot be filed under the new one.
+    if fd < 0 && out_of_fds(errno()) {
+        return Err(errno());
+    }
     let pidfd = (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
-    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).map_err(|_| libc::EACCES)?;
-    let status = std::fs::read(format!("/proc/{pid}/status")).map_err(|_| libc::EACCES)?;
+    let closed = |e: std::io::Error| e.raw_os_error().filter(|e| out_of_fds(*e)).unwrap_or(libc::EACCES);
+    let mem = std::fs::File::open(format!("/proc/{pid}/mem")).map_err(closed)?;
+    let status = std::fs::read(format!("/proc/{pid}/status")).map_err(closed)?;
     let i = status.windows(6).position(|w| w == b"Umask:").ok_or(libc::EACCES)?;
     let umask = status[i + 6..].iter().skip_while(|c| c.is_ascii_whitespace()).take_while(|c| c.is_ascii_digit()).fold(0u32, |a, c| a * 8 + (c - b'0') as u32);
     let cwd = open_proc(&format!("/proc/{pid}/cwd")).ok().and_then(|fd| {
@@ -223,9 +233,24 @@ pub(crate) fn process(pid: u32) -> Result<Process, i32> {
 /// unrestricted thread too.
 pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>) {
     let _ = std::thread::Builder::new().name("tartaros-guard".into()).spawn(move || {
+        // The agent's own limits were set in its pre_exec, before it sent the
+        // listener this thread serves: raising tartaros's soft limit now does
+        // not reach it.
+        let nofile = raise_nofile();
         let restricted = restrict_this_thread(setup.ruleset.as_raw_fd());
         drop(setup.ruleset);
-        let mut g = Guard { matcher: setup.matcher, ask, procs: HashMap::new(), fd: listener.as_raw_fd(), git_dirs: HashSet::new(), hook_dirs: HashSet::new() };
+        let cap = cache_cap(nofile);
+        let mut g = Guard {
+            matcher: setup.matcher,
+            ask,
+            procs: HashMap::new(),
+            cap,
+            sweep_at: SWEEP_MIN.min(cap),
+            nofile,
+            fd: listener.as_raw_fd(),
+            git_dirs: HashSet::new(),
+            hook_dirs: HashSet::new(),
+        };
         loop {
             let mut pfd = libc::pollfd { fd: g.fd, events: libc::POLLIN, revents: 0 };
             if unsafe { libc::poll(&mut pfd, 1, -1) } < 0 {
@@ -254,7 +279,17 @@ pub(crate) fn start(setup: Setup, listener: Arc<OwnedFd>, ask: mpsc::Sender<Ask>
                 reply(g.fd, req.id, -libc::EACCES);
                 continue;
             }
-            match g.decide(&req) {
+            let mut decided = g.decide(&req);
+            if matches!(decided, Err(e) if out_of_fds(e)) && !g.procs.is_empty() {
+                // What is kept may be what fills the table: drop it, decide again.
+                g.procs.clear();
+                decided = g.decide(&req);
+            }
+            match decided {
+                Err(e) if out_of_fds(e) => {
+                    say_out_of_fds(g.nofile, g.procs.len(), nr, req.pid);
+                    reply(g.fd, req.id, -libc::ENFILE);
+                }
                 Err(e) => reply(g.fd, req.id, -e),
                 Ok(job) => {
                     if matches!(job.op, Exec::Open { blocking: true, .. } | Exec::Reopen { blocking: true, .. }) {
@@ -328,6 +363,12 @@ struct Guard {
     ask: mpsc::Sender<Ask>,
     /// What is kept per process (by thread id, as notifications name them).
     procs: HashMap<u32, Process>,
+    /// At most this many processes kept (`cache_cap`).
+    cap: usize,
+    /// Drop what is kept of exited processes when `procs` reaches this size.
+    sweep_at: usize,
+    /// The RLIMIT_NOFILE soft limit the guard runs with.
+    nofile: u64,
     fd: RawFd,
     /// `.git` directories made in the run (device, inode).
     git_dirs: HashSet<(u64, u64)>,
@@ -357,15 +398,58 @@ impl Guard {
             p.pidfd.as_ref().is_some_and(|fd| unsafe { libc::syscall(libc::SYS_pidfd_send_signal, fd.as_raw_fd(), 0, std::ptr::null::<libc::c_void>(), 0) } == 0)
         };
         if !self.procs.get(&pid).is_some_and(alive) {
-            let (tx, rx) = mpsc::channel();
-            self.ask.send(Ask::Process(pid, tx)).map_err(|_| libc::EACCES)?;
-            let p = rx.recv().map_err(|_| libc::EACCES)??;
-            if self.procs.len() > 4096 {
-                self.procs.clear();
+            // What was kept under this pid belongs to an exited process.
+            self.procs.remove(&pid);
+            if self.procs.len() >= self.sweep_at {
+                self.sweep();
             }
+            let p = match self.ask_process(pid) {
+                // Out of descriptors: drop everything kept, once, and retry.
+                Err(e) if out_of_fds(e) && !self.procs.is_empty() => {
+                    self.procs.clear();
+                    self.ask_process(pid)?
+                }
+                r => r?,
+            };
             self.procs.insert(pid, p);
         }
         Ok(self.procs.get(&pid).expect("inserted above"))
+    }
+
+    fn ask_process(&self, pid: u32) -> Result<Process, i32> {
+        let (tx, rx) = mpsc::channel();
+        self.ask.send(Ask::Process(pid, tx)).map_err(|_| libc::EACCES)?;
+        rx.recv().map_err(|_| libc::EACCES)?
+    }
+
+    /// Drop what is kept of processes that have exited (their pidfd is
+    /// readable, all asked in one poll) and of those with no pidfd (never
+    /// reused: they cannot be told from a later process at the same pid). If
+    /// the live ones still fill the cache, drop them all: each is opened again
+    /// on its next call. The next sweep comes when the cache has doubled, so
+    /// its cost stays proportional to the calls.
+    fn sweep(&mut self) {
+        let mut pids = Vec::with_capacity(self.procs.len());
+        let mut pfds = Vec::with_capacity(self.procs.len());
+        self.procs.retain(|pid, p| match &p.pidfd {
+            Some(fd) => {
+                pids.push(*pid);
+                pfds.push(libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 });
+                true
+            }
+            None => false,
+        });
+        if !pfds.is_empty() && unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, 0) } >= 0 {
+            for (pid, pfd) in pids.iter().zip(&pfds) {
+                if pfd.revents != 0 {
+                    self.procs.remove(pid);
+                }
+            }
+        }
+        if self.procs.len() >= self.cap {
+            self.procs.clear();
+        }
+        self.sweep_at = (self.procs.len() * 2).clamp(SWEEP_MIN.min(self.cap), self.cap);
     }
 
     fn open_proc(&self, path: String) -> Result<OwnedFd, i32> {
@@ -994,6 +1078,12 @@ fn run(job: Job, listener: RawFd) -> Option<(u64, u64)> {
     match r {
         Ok(Some(fd)) => add_fd(listener, job.id, fd, job.cloexec),
         Ok(None) => reply(listener, job.id, 0),
+        // This thread made the call: a full table is tartaros's, not an errno
+        // for the agent to take as its own.
+        Err(e) if out_of_fds(e) => {
+            say_out_of_fds(current_nofile(), 0, -1, 0);
+            reply(listener, job.id, -libc::ENFILE);
+        }
         Err(e) => reply(listener, job.id, -e),
     }
     made
@@ -1029,8 +1119,15 @@ fn add_fd(listener: RawFd, id: u64, fd: OwnedFd, cloexec: bool) {
     if r >= 0 {
         return;
     }
-    if errno() != libc::EINVAL {
-        return; // the caller is gone (ENOENT)
+    match errno() {
+        libc::EINVAL => {}      // no SECCOMP_ADDFD_FLAG_SEND (Linux < 5.14)
+        libc::ENOENT => return, // the caller is gone
+        // The agent's own table is full (EMFILE), or the like: its error, and
+        // the call still waits for an answer.
+        e => {
+            reply(listener, id, -e);
+            return;
+        }
     }
     a.flags = 0;
     let n = unsafe { libc::ioctl(listener, SECCOMP_IOCTL_NOTIF_ADDFD as _, &mut a) };
@@ -1094,6 +1191,7 @@ pub(crate) fn open_proc(p: &str) -> Result<OwnedFd, i32> {
         return Err(match errno() {
             libc::ENOENT => libc::ENOENT,
             libc::EBADF => libc::EBADF,
+            e if out_of_fds(e) => e,
             _ => libc::EACCES,
         });
     }
@@ -1141,4 +1239,81 @@ fn is_procfs(fd: &OwnedFd) -> bool {
 
 fn errno() -> i32 {
     std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO)
+}
+
+/// Drop what is kept of exited processes from this many entries on.
+const SWEEP_MIN: usize = 64;
+
+/// An errno that says tartaros's process has no descriptor left.
+fn out_of_fds(e: i32) -> bool {
+    e == libc::EMFILE || e == libc::ENFILE
+}
+
+fn current_nofile() -> u64 {
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return 0;
+    }
+    rl.rlim_cur as u64
+}
+
+/// Raise tartaros's RLIMIT_NOFILE soft limit to the hard one (a CI often starts
+/// it at 1024) and return the soft limit in effect.
+fn raise_nofile() -> u64 {
+    // A hard limit can be huge; this is more than the guard ever needs.
+    const ENOUGH: libc::rlim_t = 1 << 20;
+    let mut rl = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } != 0 {
+        return 1024;
+    }
+    let want = rl.rlim_max.min(ENOUGH);
+    if rl.rlim_cur < want {
+        let up = libc::rlimit { rlim_cur: want, rlim_max: rl.rlim_max };
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &up) } == 0 {
+            rl.rlim_cur = want;
+        }
+    }
+    rl.rlim_cur as u64
+}
+
+/// How many processes the guard keeps, from its descriptor limit: four
+/// descriptors each, in what is left after a reserve (a quarter of the limit,
+/// at least 64) for the descriptors of the calls themselves and the rest of
+/// tartaros. Between 4 and 4096.
+fn cache_cap(nofile: u64) -> usize {
+    let reserve = (nofile / 4).max(64);
+    (nofile.saturating_sub(reserve) / 4).clamp(4, 4096) as usize
+}
+
+/// Say on tartaros's stderr that a call was refused for want of descriptors
+/// (the agent sees ENFILE): the first time, then at every power of two.
+fn say_out_of_fds(nofile: u64, kept: usize, nr: i64, pid: u32) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if !n.is_power_of_two() {
+        return;
+    }
+    let call = if nr >= 0 { format!("syscall {nr} of pid {pid}") } else { "a call".to_string() };
+    eprintln!(
+        "tartaros: the trust-handoff guard ran out of file descriptors (RLIMIT_NOFILE {nofile}, {kept} processes kept) and refused {call} with ENFILE; this is not a policy denial: raise the hard limit (ulimit -Hn) tartaros starts with ({n} so far)"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_cap;
+
+    #[test]
+    fn the_cache_fits_in_the_descriptor_limit() {
+        for nofile in [0, 64, 256, 1024, 4096, 65536, 1 << 20] {
+            let cap = cache_cap(nofile) as u64;
+            assert!((4..=4096).contains(&cap));
+            if nofile >= 256 {
+                assert!(cap * 4 <= nofile * 3 / 4, "{nofile}: {cap}");
+            }
+        }
+        assert_eq!(cache_cap(1024), 192);
+        assert_eq!(cache_cap(1 << 20), 4096);
+    }
 }

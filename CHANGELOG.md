@@ -5,6 +5,20 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Linux: the trust-handoff guard no longer runs out of file descriptors in a long run.**
+  It kept up to four descriptors (pidfd, memory, cwd, root) for every process it ever saw,
+  up to 4096 entries, on the RLIMIT_NOFILE soft limit tartaros inherited. Under the usual
+  1024 of a CI, the 254th short process that made a name failed, and from then on every
+  file the agent created was refused (`too many open files`, `cannot create /dev/null:
+  Permission denied`). Now the guard raises tartaros's own soft limit to the hard one
+  (after the agent's limits are set, so the agent's are unchanged), drops what it kept of
+  exited processes, and sizes its cache from the limit. A call it still cannot serve for
+  want of descriptors is refused with ENFILE and said on stderr as that, not as a policy
+  denial. A descriptor the guard cannot add to the agent (its own table full) is now
+  answered with that error instead of leaving the call waiting.
+
 ## [0.1.0-alpha.37] — 2026-12-18
 
 ### Added
