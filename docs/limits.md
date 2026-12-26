@@ -41,7 +41,11 @@ than you asked for.
   prints, when the run ends, how many calls it served, how long they took on it
   (p50, p99, max), how many it refused and how many processes it kept; an
   absolute path instead appends the same as one JSON object to that file (since
-  0.1.0-alpha.39). It only counts. A repository
+  0.1.0-alpha.39). It only counts. Once the supervisor has read such a call, only a
+  fatal signal ends the wait (since 0.1.0-alpha.40): a signal handler runs after the
+  call returns, so it cannot break out of opening a FIFO for writing that has no reader.
+  On a kernel before 5.19 the wait can still be interrupted, and a signal with a
+  handler can make a new file fail with "File exists". A repository
   the agent makes during the run gets `*.sample` hooks and a `.git/config` that
   holds only the keys `git init` and `git clone` write, checked before the guard
   writes it, so `git init`, `git clone` and `git commit` work there and
