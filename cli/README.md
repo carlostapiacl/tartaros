@@ -25,10 +25,10 @@ depth and `<root>/**/.x/**` what is inside it, so pass both to hold a directory
 and its contents. macOS holds exactly what the pattern names, present or not.
 Linux holds an any-depth write pattern on every match that exists when the run
 starts (a new one where the trust-handoff set holds that name) and refuses, exit
-78, a single-`*` pattern, an any-depth read pattern and one with no base, as
+125, a single-`*` pattern, an any-depth read pattern and one with no base, as
 `--settings` does. A grant (`--write`, `--read-allow`, `writable_roots`,
 `read_allows`) takes only a concrete path: one with `*` or `?` is refused (exit
-78). Brackets alone stay a literal name (`[WIP] project`). Until 0.1.0-alpha.28 a
+125). Brackets alone stay a literal name (`[WIP] project`). Until 0.1.0-alpha.28 a
 flag or TOML value was always taken as a literal path, so a pattern there
 protected nothing.
 | `--materialize` | pre-create absent top-level trust-handoff placeholders so the Linux carve protects them |
