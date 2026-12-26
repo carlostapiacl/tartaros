@@ -35,6 +35,9 @@ jobs:
       - name: open unprivileged user namespaces
         if: matrix.userns == 'open'
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: tools the macOS image lacks
+        if: runner.os == 'macOS'
+        run: brew install --quiet go tmux
       - name: build
         run: cargo build --release -p tartaros-cli
       - name: tools
