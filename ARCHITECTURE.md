@@ -40,7 +40,7 @@ flowchart TB
 | [`backends/microvm`](backends/microvm/) | Compiles the same policy to an OCI runtime bundle; phase 1 is validated against gVisor (`runsc`). See [`docs/microvm-backend.md`](docs/microvm-backend.md). |
 | [`broker/`](broker/) | The one door out: a forward/CONNECT proxy limited to allowed domains, with mandatory client auth, TTL, quota, bounded workers, and per-host credential injection. |
 | [`collect/`](collect/) | Collectors that attach to the agent's process tree by pid and emit effect events. |
-| [`cli/`](cli/) | `tartaros run`, `explain`, `version`. |
+| [`cli/`](cli/) | `tartaros run`, `explain`, `why`, `schema`, `snapshot`, `rollback`, `setup`, `version`. |
 | [`security-bench/`](security-bench/) | The conformance corpus, the runner, mutation mode, and cross-sandbox comparisons. |
 
 ## Three rules the code follows
@@ -65,6 +65,7 @@ Every collector emits the same event, one JSON object per line:
 
 The format is the only contract ([docs/interface.md](docs/interface.md), [schema](docs/schema/effect/v1.json)). TartarOS doesn't know who reads it, and a reader
 doesn't need to link TartarOS. Collectors observe the process tree, so they also
-see what the policy allowed, which the enforcement layer never reports. The log is
+see what the policy allowed, which the enforcement layer never reports (on macOS the
+log adds the denials the kernel reports, with the rule). The log is
 for visibility and analysis; enforcement is the kernel policy. Axes, collectors and
 record modes are in [`CATALOG.md`](CATALOG.md).
