@@ -1,24 +1,26 @@
 # TartarOS
 
-**A local sandbox for AI coding agents that you can test yourself.**
+**A local sandbox for AI coding agents, on macOS and Linux.**
 
-Let Claude Code, Codex or any agent run unattended. Your secrets stay out of its
-reach, its network stays on an allowlist, your repo stays clean, and nothing it
-leaves behind runs later outside the box. Every one of those claims is a test in
-this repo that you can run on your own machine.
+![An agent fixes a file and leaves a git hook. Without a sandbox the hook runs at the next commit. Inside tartaros the fix is kept and the hook is refused.](docs/assets/demo/demo.gif)
 
-TartarOS grew out of [sandbox-conformance](https://github.com/carlostapiacl/sandbox-conformance),
-the lab where I measure agent sandboxes. It is where I try to build the one the lab
-asks for: safe by default, with every protection configurable, so you can turn it
-on, off or narrow it per run, and `tartaros explain` shows what a run grants. It is
-alpha, under active development, and open to contributions ([how](#contributing)).
+An agent with write access to your repo can leave a git hook, a `.claude/settings.json` or
+an `.mcp.json` there. It runs later, as you, outside whatever sandbox the agent had. TartarOS
+lets the agent edit your code and refuses those files. The same run closes the network except
+for the domains you list, and hides the paths you name, such as `~/.ssh`.
 
-Open source (Apache-2.0) · macOS and Linux · Windows backend (preview) · one binary · no Docker, no VM, no
-account, no login · written in Rust · `v0.1.0-alpha.39`
+```
+brew install carlostapiacl/tap/tartaros      # or: npm i -g @carlostapiacl/tartaros
+```
 
-[Website](https://carlostapiacl.github.io/tartaros/) ·
-[Evidence](https://carlostapiacl.github.io/tartaros/evidence.html) ·
-[Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+Try it in any git repo, no agent needed:
+
+```
+tartaros run --write . -- sh -c 'echo x > .git/hooks/pre-commit'
+# sh: .git/hooks/pre-commit: Operation not permitted     (on macOS)
+```
+
+With an agent:
 
 ```
 tartaros run --write ./repo --read-deny ~/.ssh --read-deny ~/.aws \
@@ -28,6 +30,19 @@ tartaros run --write ./repo --read-deny ~/.ssh --read-deny ~/.aws \
 
 Measured on macOS: Claude Code works confined like this, with egress only to
 the domains you list ([evidence](evidence/2026-10-14/macos/claude-code-allow-domain.txt)).
+
+One binary, written in Rust. No Docker, no VM, no account. Apache-2.0. `v0.1.0-alpha.39`;
+what is left before beta is in the [roadmap](ROADMAP.md#road-to-010-beta1).
+The Windows backend is a preview.
+
+[Website](https://carlostapiacl.github.io/tartaros/) ·
+[Evidence](https://carlostapiacl.github.io/tartaros/evidence.html) ·
+[Limits](docs/limits.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Security](SECURITY.md)
+
+Each claim below is a test in this repo that you can [run on your own machine](#checking-it-yourself).
+TartarOS grew out of [sandbox-conformance](https://github.com/carlostapiacl/sandbox-conformance),
+the lab where I measure agent sandboxes. Every protection can be turned on, off or narrowed
+per run, and `tartaros explain` shows what a run grants.
 
 ## What you get
 
