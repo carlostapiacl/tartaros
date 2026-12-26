@@ -5,6 +5,8 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.40] — 2026-12-26
+
 ### Fixed
 
 - **Linux: a signal could make a new file fail with "File exists".** The supervisor makes files
