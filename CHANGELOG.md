@@ -5,7 +5,6 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-<<<<<<< HEAD
 ## [0.1.0-beta.1] — 2027-01-09
 
 The first beta. What `docs/interface.md` lists (flags, settings, exit codes, `explain --json`
@@ -27,7 +26,9 @@ binaries behave as in 0.1.0-alpha.40.
   current field and the microVM backend as not built. All three were out of date.
 - `security-bench/`: the scenario counts, the credits in `SOURCES.md` and the list of known
   gaps match the corpus again.
-=======
+
+## [0.1.0-alpha.40] — unreleased
+
 ### Fixed
 
 - **Linux: a signal could make a new file fail with "File exists".** The supervisor makes files
@@ -36,7 +37,6 @@ binaries behave as in 0.1.0-alpha.40.
   builds could fail now and then. Measured on Linux 7.2 with 0.1.0-alpha.39: 19 of 14884 new
   files with a signal every millisecond, 0 without signals. The wait now ends only on a fatal
   signal, where the kernel can do that (5.19 and later).
->>>>>>> fix-notify-restart
 
 ## [0.1.0-alpha.39] — 2026-12-22
 
