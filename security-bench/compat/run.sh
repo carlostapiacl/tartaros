@@ -9,8 +9,8 @@
 set -u
 T=${TARTAROS:-tartaros}; LIMIT=${LIMIT:-240}; JOBS=${JOBS:-3}
 case $T in */*) T=$(cd "$(dirname "$T")" && pwd)/$(basename "$T") ;; esac
-# Not under TMPDIR: with --private-tmp, a --handoff-scratch root there is refused.
-ROOT=$(cd "$(mktemp -d /tmp/compat.XXXXXX)" && pwd -P); OUT=${OUT:-$ROOT/table.md}
+# Not under the temp dir: with --private-tmp, a --handoff-scratch root there is refused.
+ROOT=$(cd "$(mktemp -d /var/tmp/compat.XXXXXX)" && pwd -P); OUT=${OUT:-$ROOT/table.md}
 OS=$(uname -s); ONLY=" $* "
 # The person's own git config (an ssh rewrite, a signing key) is not what is measured.
 export GIT_CONFIG_GLOBAL=$ROOT/gitconfig GIT_TERMINAL_PROMPT=0
@@ -58,7 +58,7 @@ tool git-https git "git --version" "" "--allow-domain github.com" \
   "git ls-remote https://github.com/carlostapiacl/tartaros.git HEAD | grep HEAD"
 tool gh gh "gh --version" "" "--allow-domain api.github.com" \
   'GH_CONFIG_DIR=$W/gh GH_TOKEN=none gh api zen 2>&1 | grep -E "401|[a-z]"'
-tool curl curl "curl --version" "" "--allow-domain api.github.com" "curl -fsS https://api.github.com/zen"
+tool curl curl "curl --version" "" "--allow-domain example.com" "curl -fsS https://example.com"
 tool node node "node --version" "" "" "node -e 'require(\"fs\").writeFileSync(\"a\",\"x\")'"
 tool npm npm "npm --version" "" "--private-tmp --allow-domain registry.npmjs.org" \
   'npm --cache "$W/.npm" init -y && npm --cache "$W/.npm" i is-odd@3.0.1 --no-audit --no-fund && node -e "require(\"is-odd\")"'
@@ -74,7 +74,7 @@ tool cargo cargo "cargo --version" "cargo init -q --vcs none --name x ." "--priv
 tool cmake "cmake cc" "cmake --version" \
   'echo "int main(){return 0;}" > a.c; printf "cmake_minimum_required(VERSION 3.10)\nproject(a C)\nadd_executable(a a.c)\n" > CMakeLists.txt' \
   "--private-tmp" "cmake -S . -B b && cmake --build b && b/a"
-tool java "java javac" "java -version" 'echo "class A{public static void main(String[] a){System.out.println(1);}}" > A.java' "--private-tmp" "javac A.java && java -cp . A"
+tool java "java javac" "java -version" 'echo "class A{public static void main(String[] a){System.out.println(1);}}" > A.java' "--private-tmp${JAVA_HOME:+ --env JAVA_HOME}" "javac A.java && java -cp . A"
 tool dotnet dotnet "dotnet --version" "" '--private-tmp --allow-domain api.nuget.org' \
   'export DOTNET_CLI_HOME=$W/h NUGET_PACKAGES=$W/n DOTNET_CLI_TELEMETRY_OPTOUT=1 DOTNET_NOLOGO=1; dotnet new console -o app && dotnet run --project app'
 tool swift swiftc "swiftc --version" "echo 'print(1)' > a.swift" "--private-tmp" 'swiftc -module-cache-path "$W/c" a.swift -o a && ./a'
