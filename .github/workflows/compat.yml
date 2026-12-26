@@ -1,0 +1,49 @@
+name: compat
+# Real developer tools, with and without tartaros (security-bench/compat). It runs
+# when the suite changes and on the pull request that sets a new version.
+on:
+  pull_request:
+    paths:
+      - "security-bench/compat/**"
+      - ".github/workflows/compat.yml"
+      - "Cargo.toml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compat-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tools:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    # Without user namespaces some tools are known not to work (docs/limits.md):
+    # that row is measured and published, and does not hold the pull request.
+    continue-on-error: ${{ matrix.userns == 'restricted' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macos, runner: macos-15, userns: none }
+          - { name: linux, runner: ubuntu-24.04, userns: open }
+          - { name: linux without user namespaces, runner: ubuntu-24.04, userns: restricted }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: open unprivileged user namespaces
+        if: matrix.userns == 'open'
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: build
+        run: cargo build --release -p tartaros-cli
+      - name: tools
+        env:
+          TARTAROS: target/release/tartaros
+          OUT: ${{ runner.temp }}/table.md
+        run: bash security-bench/compat/run.sh
+      - name: publish the table
+        if: always()
+        env:
+          OUT: ${{ runner.temp }}/table.md
+        run: cat "$OUT" >> "$GITHUB_STEP_SUMMARY"
