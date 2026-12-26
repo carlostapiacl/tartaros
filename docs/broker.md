@@ -157,7 +157,7 @@ tartaros run --allow-domain api.github.com \
 ```
 
 In a policy file, `[[request_rule]]` with `host`, `methods` and `paths`; in
-`--settings`, `network.requestRules: [{ "host", "methods", "paths" }]` (tartaros's
+`--settings`, `tartaros.requestRules: [{ "host", "methods", "paths" }]` (tartaros's
 own field: sandbox-runtime filters requests with a callback, not a setting).
 
 - **A host with rules is terminated** with the run's CA, as a masked credential's

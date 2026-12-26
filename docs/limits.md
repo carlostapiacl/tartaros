@@ -144,9 +144,10 @@ than you asked for.
 - **The effect log is observed, not a guarantee.** Enforcement is guaranteed; the
   log is fed by collectors that sample the process tree (network, secret, process,
   MCP and file-write, on both OS), so a very short-lived event can be missed. The
-  file-write collector observes *allowed* writes — a denied write (outside the
-  roots or to a handoff path) is blocked before the fd opens, so it is enforced,
-  not logged. Use the log for visibility and intent, never as the enforcement
+  file-write collector observes *allowed* writes. A denied write (outside the
+  roots or to a handoff path) is blocked before the fd opens: macOS logs it with
+  the rule that denied it (since 0.1.0-alpha.37), Linux enforces it without a log
+  entry. Use the log for visibility and intent, never as the enforcement
   boundary — that is the kernel policy.
 - **Namespaces need root or an unprivileged user namespace on Linux.** Where the
   host allows them, every run (since 0.1.0-alpha.7) gets a private PID namespace
@@ -236,7 +237,7 @@ than you asked for.
   default seccomp profile), `--allow-domain` falls back to the port grant with a
   loud warning. That is scoped egress for a trusted agent, not containment of
   hostile code, so under `--strict` (and the profiles that set it, such as
-  `hostile-code`) the run refuses instead, with exit 1. `explain` says which
+  `hostile-code`) the run refuses instead, with exit 125. `explain` says which
   applies. The broker is
   a host:port capability: a TCP tunnel with TLS end to end, so it does not inspect
   SNI or certificates.

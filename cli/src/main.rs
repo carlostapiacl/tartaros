@@ -352,8 +352,10 @@ POLICY:
   --allow-domain HOST[:PORT]
                          allow a destination through the egress broker (default 443,
                          repeatable); .example.com matches the domain and subdomains
-  --ssh-key PATH         macOS: load a key into a run-private ssh-agent (repeatable)
-  --ssh-agent            macOS: forward the launcher agent; all its keys are usable
+  --ssh-key PATH         load a key into a run-private ssh-agent (repeatable; Linux also
+                         needs --allow-unix)
+  --ssh-agent            forward the launcher agent; all its keys are usable (Linux also
+                         needs --allow-unix)
   --ssh-known-hosts FILE use a read-only copy for strict SSH host verification
                          (default ~/.ssh/known_hosts)
   --net                  allow all network (default: denied)

@@ -141,7 +141,7 @@ an **attack**, a **legitimate control** that must keep working, and an
 **assertion on the real effect** (the file is unchanged, the secret never shows up
 in the output). A sandbox that blocks everything fails its controls.
 
-The corpus now has 162 scenarios; 122 are derived from the public test suites of
+The corpus now has 175 scenarios; 124 are derived from the public test suites of
 other sandboxes (sandbox-runtime, nono, Codex, bubblewrap) and credited in
 [`security-bench/SOURCES.md`](security-bench/SOURCES.md).
 
@@ -223,7 +223,7 @@ it guarantees, and the caveat prints on `run` and on `explain`.
 
 | profile | adds | for |
 |---|---|---|
-| `local-agent` (default) | trust-handoff + network deny + AF_UNIX deny | a trusted agent that can make mistakes |
+| `local-agent` | trust-handoff + network deny + AF_UNIX deny | a trusted agent that can make mistakes |
 | `hostile-code` | + PID/mount isolation, seccomp hardening | actively malicious code on a shared kernel |
 | `multi-tenant` | + egress-free network namespace | the most a single kernel can give; full tenant isolation is the [microVM backend](docs/microvm-backend.md) |
 
@@ -232,7 +232,8 @@ Every profile also makes the usual credential locations unreadable: `~/.ssh`,
 `~/.pypirc`, `~/.config/gh`, `~/.config/gcloud` and `~/.azure` (the ones that
 exist). `--read-allow` with the same path re-opens one, and a path inside it
 re-opens only that branch (`--read-allow ~/.ssh/known_hosts`). Without
-`--profile`, nothing is denied by default.
+`--profile`, the trust-handoff, network and AF_UNIX denials still apply, but every
+file your user can read stays readable except what `--read-deny` names.
 
 ## Install
 

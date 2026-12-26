@@ -1,6 +1,7 @@
 # Design — microVM backend (true multi-tenant isolation)
 
-Status: **design, not built.** This is the one honest ceiling TartarOS declares in
+Status: **phase 1 (gVisor) built and validated under `runsc`; phase 2 (Firecracker) is
+design.** Neither is selectable from the CLI yet. This is the one honest ceiling TartarOS declares in
 [`SECURITY.md`](../SECURITY.md): the Landlock/Seatbelt backends confine an agent on
 a **shared kernel**, so a kernel LPE crosses the boundary and the `multi-tenant`
 profile does **not** provide tenant isolation. A microVM backend is the only way to

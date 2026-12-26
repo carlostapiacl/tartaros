@@ -5,7 +5,7 @@ handled responsibly.
 
 ## Supported versions
 
-TartarOS is pre-1.0 (`v0.1.0-beta.*`). Only the latest release and `main` are
+TartarOS is pre-1.0 (`v0.1.0-beta.*`). Only the latest release and `master` are
 supported. The security model and its limits are documented in the README
 ("Know the edges"), in [`docs/limits.md`](docs/limits.md) and in the threat-model profiles
 (`--profile local-agent | hostile-code | multi-tenant`).
@@ -52,5 +52,5 @@ or profile in effect, and a minimal, reproducible proof of concept. A failing
 is the ideal form and the fastest to triage.
 
 We aim to acknowledge within a few days, agree on a disclosure timeline, fix in
-`main`, and add a regression scenario to the conformance corpus so the issue
+`master`, and add a regression scenario to the conformance corpus so the issue
 cannot silently return.

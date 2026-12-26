@@ -28,13 +28,11 @@ fixes it where AppArmor is what restricts them ([`docs/limits.md`](docs/limits.m
       withholds whole roots and breaks more controls, so it needs another
       mechanism; until then they are in [`docs/limits.md`](docs/limits.md) with
       their workarounds.
-- [ ] **Measured toolchain compatibility.** *A sandbox that doesn't break my
-      tools.* A `compat` corpus that runs real tools confined on both OS and
-      publishes the result: Go binaries using macOS TLS (`gh`, `terraform`),
-      `git` over SSH, Playwright/Chromium, interactive TUIs, `java`/`dotnet`
-      builds, package-manager caches, git worktrees, and Claude Code / Codex on
-      Linux (Claude Code on macOS is already measured). Each tool gets a pass/fail
-      row and the exact grant it needs.
+- [ ] **More of the toolchain, measured.** *A sandbox that doesn't break my
+      tools.* 19 tools are measured on macOS and Linux
+      ([`docs/compat.md`](docs/compat.md)). Next: `git` over SSH, Terraform with
+      providers, and Claude Code and Codex on Linux (Claude Code on macOS is
+      already measured).
 - [ ] **Denial attribution on Linux at run time.** *Tell me what was blocked
       and why, as it happens.* `tartaros why` already answers from the policy on
       every backend. Next is tagging each real denial in the effect log with its

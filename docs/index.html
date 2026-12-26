@@ -191,11 +191,10 @@
     <h2 id="start-h">Get started</h2>
     <div class="cols">
       <div>
-        <p>Build the binary:</p>
-<pre><code>git clone https://github.com/carlostapiacl/tartaros
-cd tartaros
-cargo build --release -p tartaros-cli
-./target/release/tartaros version</code></pre>
+        <p>Install it on macOS or Linux:</p>
+<pre><code>brew install carlostapiacl/tap/tartaros
+tartaros version</code></pre>
+        <p>npm, prebuilt archives and building from source are in the <a href="https://github.com/carlostapiacl/tartaros#install">README</a>.</p>
       </div>
       <div>
         <p>Run an agent on a repo with its keys hidden and two domains allowed:</p>
@@ -218,7 +217,7 @@ cargo build --release -p tartaros-cli
         <ul class="edges">
           <li>Landlock and Seatbelt share the host kernel, so a kernel exploit crosses them. For untrusted code, use the microVM backend: phase 1 is validated under gVisor, and phase 2 (Firecracker) is next.</li>
           <li>macOS teardown is best effort for daemons that leave the process group; Linux reaps them.</li>
-          <li>On Linux, unix sockets are all or nothing: the default profile warns when <code>docker.sock</code> is reachable, and <code>--deny-unix</code> closes it.</li>
+          <li>On Linux, unix sockets are all or nothing: they are denied by default, and <code>--allow-unix</code> opens them all, <code>docker.sock</code> included.</li>
           <li>Disk space isn't capped yet; memory, processes and CPU are.</li>
         </ul>
         <p><a href="https://github.com/carlostapiacl/tartaros/blob/master/docs/limits.md">All limits, per system</a></p>
