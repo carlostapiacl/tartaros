@@ -144,12 +144,18 @@ pub(crate) fn channel() -> std::io::Result<Channel> {
 /// Async-signal-safe: syscalls on memory built before the fork.
 pub(crate) unsafe fn install_in_child(f: &Filter, sock: RawFd) -> std::io::Result<()> {
     let prog = libc::sock_fprog { len: f.0.len() as u16, filter: f.0.as_ptr() as *mut libc::sock_filter };
-    let listener = libc::syscall(
-        libc::SYS_seccomp,
-        libc::SECCOMP_SET_MODE_FILTER,
-        libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
-        &prog as *const libc::sock_fprog,
-    ) as RawFd;
+    let install = |flags: libc::c_ulong| {
+        libc::syscall(libc::SYS_seccomp, libc::SECCOMP_SET_MODE_FILTER, flags, &prog as *const libc::sock_fprog) as RawFd
+    };
+    // The supervisor makes the call for the agent. A signal that arrives while the
+    // agent waits for the answer would restart the call after it was made, and the
+    // second one finds the first one's file (EEXIST; Go signals itself all the time).
+    // WAIT_KILLABLE_RECV: once the supervisor has read the call, only a fatal signal
+    // ends the wait. A kernel before 5.19 does not know the flag (EINVAL).
+    let mut listener = install(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER | libc::SECCOMP_FILTER_FLAG_WAIT_KILLABLE_RECV);
+    if listener < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINVAL) {
+        listener = install(libc::SECCOMP_FILTER_FLAG_NEW_LISTENER);
+    }
     if listener < 0 {
         let e = std::io::Error::last_os_error();
         // A tartaros run inside another one: the kernel allows one listener

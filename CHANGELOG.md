@@ -5,6 +5,17 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-alpha.40] — 2026-12-26
+
+### Fixed
+
+- **Linux: a signal could make a new file fail with "File exists".** The supervisor makes files
+  for the agent. A signal with a handler that arrived during that wait restarted the call after
+  the file was made, and the second call found it. Go signals its own threads, so `go get` and
+  builds could fail now and then. Measured on Linux 7.2 with 0.1.0-alpha.39: 19 of 14884 new
+  files with a signal every millisecond, 0 without signals. The wait now ends only on a fatal
+  signal, where the kernel can do that (5.19 and later).
+
 ## [0.1.0-alpha.39] — 2026-12-22
 
 ### Added
