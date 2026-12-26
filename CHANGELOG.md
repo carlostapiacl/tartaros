@@ -5,6 +5,23 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [0.1.0-beta.1] — 2027-01-05
+
+The first beta. What `docs/interface.md` lists (flags, settings, exit codes, `explain --json`
+and the effect log) now changes only after a deprecation warning in an earlier release. The
+binaries behave as in 0.1.0-alpha.39.
+
+### Added
+
+- **Measured compatibility with real tools** (`docs/compat.md`, `security-bench/compat/run.sh`):
+  git, gh, npm, pip, Go, Rust, Java, .NET, Swift, Playwright and others, run with and without
+  tartaros on macOS and Linux, each with the exact grant it needs.
+
+### Documentation
+
+- The README opens with a recording of what tartaros stops, and a command to try it.
+- `cli/README.md` gave 78 as the exit code of a refused policy. It is 125 since 0.1.0-alpha.36.
+
 ## [0.1.0-alpha.39] — 2026-12-22
 
 ### Added

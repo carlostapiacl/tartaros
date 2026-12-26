@@ -31,8 +31,9 @@ tartaros run --write ./repo --read-deny ~/.ssh --read-deny ~/.aws \
 Measured on macOS: Claude Code works confined like this, with egress only to
 the domains you list ([evidence](evidence/2026-10-14/macos/claude-code-allow-domain.txt)).
 
-One binary, written in Rust. No Docker, no VM, no account. Apache-2.0. `v0.1.0-alpha.39`;
-what is left before beta is in the [roadmap](ROADMAP.md#road-to-010-beta1).
+One binary, written in Rust. No Docker, no VM, no account. Apache-2.0. `v0.1.0-beta.1`:
+flags, settings, exit codes and JSON output follow a written
+[interface](docs/interface.md), and a change that breaks one is announced a release ahead.
 The Windows backend is a preview.
 
 [Website](https://carlostapiacl.github.io/tartaros/) ·

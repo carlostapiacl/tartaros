@@ -4,30 +4,16 @@ What comes next, and why it matters to the person running the agent. Each item
 lands in [`CHANGELOG.md`](CHANGELOG.md) together with a corpus scenario that proves
 it. The rule doesn't change: a capability ships with its test, or it doesn't ship.
 
-## Road to 0.1.0-beta.1
+## Beta
 
-Beta means the interface stops moving under you. From beta.1 on, a change that
-breaks a flag, a policy file or `explain --json` first ships a deprecation
-warning for at least one release. Beta.1 ships when all of these hold:
+Since 0.1.0-beta.1 the interface no longer moves under you: a change that breaks
+what [`docs/interface.md`](docs/interface.md) lists first ships a deprecation
+warning for at least one release. Real tools are measured under tartaros on
+macOS and Linux in [`docs/compat.md`](docs/compat.md).
 
-- [x] **Frozen interface.** The CLI flags, the policy file format, the exit
-      codes, the `explain --json` schema and the effect log are written down in
-      [`docs/interface.md`](docs/interface.md), with JSON Schemas in
-      [`docs/schema/`](docs/schema/), and `cli/tests/interface.rs` fails on an
-      unannounced change (0.1.0-alpha.36). The release clock of the other items
-      starts there.
-- [ ] **Measured toolchain compatibility** (below, under Now) is published.
-- [ ] **CI you can trust.** Green on Linux and macOS without reruns for two
-      releases in a row.
-- [ ] **Quiet defaults.** Two releases in a row with no `Changed` entry that
-      breaks an existing setup.
-- [ ] **Real use.** Two to three weeks of pilot use with no new bug in the
-      corpus areas.
-
-Not required for beta.1: the Windows backend (stays preview), the microVM
-backend, learn mode, and Linux hosts without user namespaces where
-`tartaros setup apparmor` is not an option (documented in
-[`docs/limits.md`](docs/limits.md)).
+Still a preview: the Windows backend and the microVM backend. On Linux hosts
+without user namespaces the protection is weaker; `tartaros setup apparmor`
+fixes it where AppArmor is what restricts them ([`docs/limits.md`](docs/limits.md)).
 
 ## Now — next release
 
