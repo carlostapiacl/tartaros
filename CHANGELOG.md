@@ -5,7 +5,7 @@ loosely [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
-## [0.1.0-beta.1] — 2027-01-05
+## [0.1.0-beta.1] — 2027-01-09
 
 The first beta. What `docs/interface.md` lists (flags, settings, exit codes, `explain --json`
 and the effect log) now changes only after a deprecation warning in an earlier release. The
