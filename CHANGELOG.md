@@ -27,7 +27,7 @@ binaries behave as in 0.1.0-alpha.40.
 - `security-bench/`: the scenario counts, the credits in `SOURCES.md` and the list of known
   gaps match the corpus again.
 
-## [0.1.0-alpha.40] — unreleased
+## [0.1.0-alpha.40] — 2026-12-26
 
 ### Fixed
 

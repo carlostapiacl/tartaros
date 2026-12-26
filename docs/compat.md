@@ -3,7 +3,7 @@
 Each tool runs a real task twice, without tartaros and with it: a build, a test run, an
 install, a clone, a page load. It passes if the task that works unconfined also works
 confined. Measured on 2026-12-26 on GitHub-hosted runners, with the enforcement code of
-0.1.0-alpha.39 ([run](https://github.com/carlostapiacl/tartaros/actions/runs/51895983073)).
+0.1.0-alpha.40 ([run](https://github.com/carlostapiacl/tartaros/actions/runs/51900043628)).
 
 | tool | macOS 15 (arm64) | Ubuntu 24.04 (x64) | Ubuntu 24.04, no user namespaces | grant, besides `--write .` |
 |---|---|---|---|---|
