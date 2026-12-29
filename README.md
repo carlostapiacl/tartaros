@@ -232,7 +232,8 @@ the crates compiled into it, with versions, licenses and Cargo.lock checksums.
 From source:
 
 ```
-cargo build --release -p tartaros-cli      # target/release/tartaros
+cargo build --release -p tartaros-cli
+export PATH="$PWD/target/release:$PATH"   # use this build in this shell
 tartaros version                           # version + active backend
 tartaros explain --config role.toml        # audit a policy without running it
 tartaros why write .git/hooks/x --config role.toml   # which rule denies this write
