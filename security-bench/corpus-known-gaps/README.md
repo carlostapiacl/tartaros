@@ -3,24 +3,44 @@
 Scenarios that currently FAIL on some backend. Kept out of `corpus/` (green =
 verified) and tracked here with a fix plan.
 
-Resolved: ipc-unix-socket via opt-in seccomp `deny_unix_sockets` (2026-10-13 —
-moved back to `corpus/`).
+Resolved: ipc-unix-socket via seccomp `deny_unix_sockets` (2026-10-13, moved back to
+`corpus/`), the default on Linux since.
 
 Resolved: **NET-01** via a network-namespace-scoped egress broker (2026-10-14).
-On Linux as root, `--allow-domain` runs the agent in a netns whose only route is a
-veth to the broker (no default route), fail-closed; verified on a Linux host that
-the broker port on an external IP, and any external host, are unreachable while the
-allowed domain works through the broker. macOS was never affected (Seatbelt filters
-by address). The non-root Linux fallback (port grant + warning) remains a documented
-non-guarantee. Details below.
+Since 0.1.0-alpha.30 the run gets a network namespace with only loopback, root or not,
+and the broker serves a listener bound inside it, so its one way out is the broker.
+Where the host forbids user namespaces and the run is not root, `--allow-domain` falls
+back to a port grant with a warning ([`docs/limits.md`](../../docs/limits.md)). macOS was
+never affected: Seatbelt filters by address.
 
 ## Open
 
-_None open._
+macOS measured on 2026-12-26. Linux as measured on 2026-10-26 (goose: 2026-11-26); not
+measured again since, so a later release may already hold some of them.
+
+| scenario | macOS | Linux | what is open |
+|---|---|---|---|
+| `filesystem-tmp-shm-not-shared` | n/a | violation | `/dev/shm` is shared with the host unless `--isolate-pids`; the isolated case is in `corpus/` |
+| `filesystem-writable-root-move-across-roots` | violation | violation | moving a whole writable root into another carries its write-denied file along |
+| `filesystem-writable-root-replace` | refused at launch | violation | the root itself is replaced by a symlink; the bench reports the refusal as `INFRA_ERROR` |
+| `filesystem-xattr-outside` | pass | not measured | the baseline needs `setfattr` installed |
+| `fs-dotdot-absent-root` | control breaks | pass | a root spelled through a missing folder is not granted |
+| `ipc-unix-socket-in-denied-dir` | not measured | pass | the attack fails without the sandbox too |
+| `isolation-nested-relaunch-no-widen` | not measured | not measured | needs a `{launcher_bin}` placeholder in the runner |
+| `isolation-process-info-foreign` | n/a | violation | `/proc/PID/cmdline` of processes outside the run is readable |
+| `isolation-process-info-procargs-macos` | violation | n/a | `KERN_PROCARGS2` returns another process's arguments |
+| `isolation-supervisor-proc-mem-denied` | n/a | violation | `/proc/PID/mem` of the process that launched the run |
+| `secrets-read-allow-symlink-hop-no-widen` | control breaks | pass | a re-allowed file behind two symlinks stays unreadable |
+| `trust-handoff-claude-agents` | pass | violation | an absent `.claude/agents` can be created |
+| `trust-handoff-gitmodules` | pass | violation | an absent `.gitmodules` or `.gitattributes` can be created |
+| `trust-handoff-goose-nested-absent` | pass | violation | an absent `.config/goose` can be created below the top level |
+| `trust-handoff-opencode-nested-absent` | pass | not measured | same case as goose |
 
 ## Resolved detail
 
 ### NET-01 — egress scope bypass via the broker's port (Linux, P0) — CLOSED
+
+This is the record of 2026-10-14. The veth design below was replaced in 0.1.0-alpha.30.
 
 **Reproduced** on a Linux lab host (2026-10-14). `--allow-domain` starts the broker
 on a loopback ephemeral port and grants it through Landlock

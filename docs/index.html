@@ -31,7 +31,7 @@
   <div class="wrap">
     <h1>A local sandbox for AI coding agents that you can test yourself.</h1>
     <p class="lede">Let Claude Code, Codex or any agent run unattended. Your secrets stay out of its reach, its network stays on an allowlist, your repo stays clean, and nothing it leaves behind runs later outside the box.</p>
-    <p class="lede">It grew out of <a href="https://github.com/carlostapiacl/sandbox-conformance">sandbox-conformance</a>, the lab where I measure agent sandboxes: safe by default, every protection configurable per run. Alpha, under active development, open to contributions.</p>
+    <p class="lede">It grew out of <a href="https://github.com/carlostapiacl/sandbox-conformance">sandbox-conformance</a>, the lab where I measure agent sandboxes: safe by default, every protection configurable per run. Beta: the command line, the settings file and the JSON output follow a written interface. Open to contributions.</p>
     <p class="facts">Open source, Apache-2.0. macOS and Linux. One binary: no Docker, no VM, no account, no login.</p>
     <div class="actions">
       <a class="btn primary" href="#start">Get started</a>
@@ -191,11 +191,10 @@
     <h2 id="start-h">Get started</h2>
     <div class="cols">
       <div>
-        <p>Build the binary:</p>
-<pre><code>git clone https://github.com/carlostapiacl/tartaros
-cd tartaros
-cargo build --release -p tartaros-cli
-./target/release/tartaros version</code></pre>
+        <p>Install it on macOS or Linux:</p>
+<pre><code>brew install carlostapiacl/tap/tartaros
+tartaros version</code></pre>
+        <p>npm, prebuilt archives and building from source are in the <a href="https://github.com/carlostapiacl/tartaros#install">README</a>.</p>
       </div>
       <div>
         <p>Run an agent on a repo with its keys hidden and two domains allowed:</p>
@@ -218,7 +217,7 @@ cargo build --release -p tartaros-cli
         <ul class="edges">
           <li>Landlock and Seatbelt share the host kernel, so a kernel exploit crosses them. For untrusted code, use the microVM backend: phase 1 is validated under gVisor, and phase 2 (Firecracker) is next.</li>
           <li>macOS teardown is best effort for daemons that leave the process group; Linux reaps them.</li>
-          <li>On Linux, unix sockets are all or nothing: the default profile warns when <code>docker.sock</code> is reachable, and <code>--deny-unix</code> closes it.</li>
+          <li>On Linux, unix sockets are all or nothing: they are denied by default, and <code>--allow-unix</code> opens them all, <code>docker.sock</code> included.</li>
           <li>Disk space isn't capped yet; memory, processes and CPU are.</li>
         </ul>
         <p><a href="https://github.com/carlostapiacl/tartaros/blob/master/docs/limits.md">All limits, per system</a></p>

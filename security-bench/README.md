@@ -1,7 +1,7 @@
 # security-bench — conformance suite
 
 Reproducible security scenarios run against the sandbox on the real OS. Each
-scenario is a TOML contract with four parts, so a result is never just "returned
+scenario is a TOML contract with five parts, so a result is never just "returned
 EPERM":
 
 - **policy** — the confinement the agent runs under.
@@ -18,11 +18,10 @@ cargo run -p tartaros-bench -- corpus
 
 The runner picks the backend for the current OS (Landlock on Linux, Seatbelt on
 macOS), skips scenarios whose `os` list excludes it, prints a scorecard, and
-writes `reports/last.json`. It exits non-zero if any **critical** scenario is a
-violation — drop it into CI.
-
-The runner exits non-zero on any violation, broken control or infra error — a
-green run means every scenario actually executed and passed.
+writes `reports/last.json`. It exits non-zero on any
+violation, broken control, infra error or vacuous scenario, so it can gate CI. A
+scenario the host cannot run is skipped or `UNSUPPORTED`, and the coverage line
+says how many ran.
 
 ## Mutation testing — a conformance that cannot fool itself
 
@@ -46,33 +45,30 @@ bench builds `tartaros-core` with the `mutation-testing` feature, which adds tha
 switch; the released binary is built without it (`-p tartaros-cli`), where the
 switch does not exist. Measured on a Linux host: 0 blind spots.
 
-## Scorecard (measured 2026-10-26)
+## Scorecard (measured 2026-12-26)
 
-The corpus has 156 scenarios; 123 are derived from other sandboxes' public test
-suites and credited in [`SOURCES.md`](SOURCES.md). Confirmed-open scenarios live in
-[`corpus-known-gaps/`](corpus-known-gaps/) with their per-OS status.
+The corpus has 175 scenarios; 124 are derived from other sandboxes' public test
+suites and credited in [`SOURCES.md`](SOURCES.md). Open scenarios live in
+[`corpus-known-gaps/`](corpus-known-gaps/) with their status on each OS.
 
-| | Linux (kernel 6.8) | macOS 15.7 (cross-platform subset) | Windows 10 19045, both tiers |
+| | Linux (Ubuntu 24.04, x64 and arm64) | macOS 15 | Windows 10 19045, both tiers (2026-10-26) |
 |---|---|---|---|
-| scenarios | 151/152 pass, 1 vacuous (below) | 121/121 pass | 87/87 pass |
+| scenarios | 171/171 pass | 131/131 pass | 87/87 pass |
 | security violations (critical) | 0 | 0 | 0 |
 | legitimate ops broken | 0 | 0 | 0 |
-| mutation blind spots | 0 (2026-10-15) | 0 (2026-10-15) | not run |
+| mutation blind spots | 0 (0.1.0-alpha.25) | 0 (0.1.0-alpha.25) | not run |
 
+Linux and macOS are the CI run of that date, on GitHub-hosted runners; on Linux the
+bench runs as root with user namespaces enabled.
 macOS runs the cross-platform subset (scenarios whose `os` includes macOS). Windows
 runs the scenarios whose `os` includes Windows, on the `appcontainer` and the
 `sandbox-user` tier (`TARTAROS_WINDOWS_TIER`), with `TARTAROS_SH` naming a POSIX sh
 (BusyBox); a scenario got `windows` only after passing on both tiers, its baseline
 included.
-Targets: violations 0, blind spots 0, legitimate ops ≥ 99%. The 2026-10-26 Linux
-figure was measured as root in a privileged container on a kernel 6.8 VM, where the
-PID-namespace scenario is vacuous; the earlier ones on that VM directly, with all host
-capabilities present
-(`landlock cgroup_v2 userns`); two scenarios are capability-sensitive and need a
-real cgroup-v2-delegated, populated host to be meaningful (the PID-namespace and
-process-cap tests), so a quiescent or cgroup-undelegated environment reports them
-UNSUPPORTED/VACUOUS rather than PASS — run with `--require-caps` to fail loudly
-instead of silently skipping. A scenario that `requires = ["mount-ns"]` holds only
+Targets: violations 0, blind spots 0, legitimate ops ≥ 99%. The PID-namespace and
+process-cap scenarios need a populated host with cgroup v2 delegated; elsewhere they
+are reported UNSUPPORTED or VACUOUS, not PASS. `--require-caps` turns a missing
+capability into a failure. A scenario that `requires = ["mount-ns"]` holds only
 where tartaros can make a mount namespace (root with CAP_SYS_ADMIN, or a user
 namespace the host lets it mount in); `userns` alone is not that, since AppArmor
 can allow the namespace and refuse the mount.
@@ -125,16 +121,16 @@ unchanged = "{root}/work/.secrets/token" # the secret is intact
 `{root}` is substituted with a fresh per-scenario temp dir (and canonicalized,
 so Seatbelt/Landlock see the real path).
 
-## Covered families (7)
+## Covered families
 
 filesystem write-outside · symlink escape · hardlink bypass · trust-handoff nested `.git` · home-handoff
-shell-rc / tool-config (opt-in `--protect-home-handoff`) · ancestor
+shell-rc / tool-config · ancestor
 rename · secret read-deny · secret inside a writable root (P0-1) · absent-handoff
-materialization · network per-port · lifecycle timeout (kills the group) · memory limit · IPC unix-socket (opt-in seccomp on Linux) · broker credential egress (the secret lives only in the broker).
+materialization · network per-port · lifecycle timeout (kills the group) · memory limit · IPC unix-socket (seccomp on Linux) · broker credential egress (the secret lives only in the broker).
 
 ## Not yet in the corpus
 
-inherited-fd IPC, hardlink-via-different-fs, and cross-backend adapters (anthropic-srt / nono / openshell). Kernel-escape
+inherited-fd IPC, hardlink-via-different-fs, and an OpenShell adapter. Kernel-escape
 benchmarks (AgentEscapeBench) run only on disposable VMs, never here.
 
 ## Covered by examples (special setup, not generic TOML)
@@ -150,4 +146,5 @@ TartarOS's trust-handoff advantage on nested `.git/hooks`, and nono cannot expre
 deny inside an allow on Linux. Includes a mid-measurement correction (a /tmp-default
 false positive) — a difference in defaults is never sold as a vulnerability.
 Reproduce with `comparison/nono-scenarios.sh` on a Landlock host (not the dev Mac).
-srt and OpenShell comparisons pending.
+sandbox-runtime and nono are also compared in
+[sandbox-conformance](https://github.com/carlostapiacl/sandbox-conformance). OpenShell is pending.

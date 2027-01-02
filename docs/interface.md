@@ -132,7 +132,7 @@ The answer to "would `run` confine this command here, and how?", with the same o
 and without starting anything. Schema: [`schema/explain/v1.json`](schema/explain/v1.json).
 
 - `confinement`: the launcher status contract of
-  [goose#12805](https://github.com/block/goose/issues/12805). `active` is false when `run` would
+  [goose#12805](https://github.com/aaif-goose/goose/issues/12805). `active` is false when `run` would
   refuse this policy on this host, with the reason in `refused`: `explain` makes the checks `run`
   makes before it starts anything. What only shows once a run starts (a snapshot over
   `--snapshot-max-bytes`, a port that cannot be bound, a key `ssh-add` rejects) can still make
